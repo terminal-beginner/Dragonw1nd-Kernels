@@ -30,6 +30,10 @@ inputs:
     required: false
     type: string
     default: O2  # Choices: O2 or O3
+  kernel_patches_commit:
+    description: "WildKernels kernel_patches full commit SHA"
+    required: false
+    default: "8a39172af1c1f96d93f41c865cd0ff1ab7e762f2"
   kernel_uname:
     required: false
     type: string
@@ -217,6 +221,8 @@ runs:
 
     - name: Clone AnyKernel3 and Other Dependencies
       shell: bash
+      env:
+        PATCHSET_REF: ${{ inputs.kernel_patches_commit }}
       run: |
         set -euo pipefail
         echo "Cloning AnyKernel3 and other dependencies..."
@@ -224,7 +230,23 @@ runs:
 
         echo "Using AnyKernel3 branch: $ANYKERNEL_BRANCH"
         git clone --depth=1 https://github.com/nullptr-t-oss/AnyKernel3.git -b "$ANYKERNEL_BRANCH"
-        git clone --depth=1 https://github.com/TheWildJames/kernel_patches.git
+        # Use a single immutable patchset SHA for every build/matrix leg.
+        if [[ ! "$PATCHSET_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo "::error::kernel_patches_commit must be a full 40-character SHA"
+          exit 1
+        fi
+        git init -q kernel_patches
+        git -C kernel_patches remote add origin https://github.com/WildKernels/kernel_patches.git
+        git -C kernel_patches fetch --depth=1 origin "$PATCHSET_REF"
+        git -C kernel_patches checkout --detach FETCH_HEAD
+        PATCHSET_SHA=$(git -C kernel_patches rev-parse HEAD)
+        if [[ "$PATCHSET_SHA" != "${PATCHSET_REF,,}" ]]; then
+          echo "::error::kernel_patches SHA mismatch: $PATCHSET_SHA != $PATCHSET_REF"
+          exit 1
+        fi
+        echo "KERNEL_PATCHES_COMMIT=$PATCHSET_SHA" >> "$GITHUB_ENV"
+        echo "WildKernels kernel_patches: $PATCHSET_SHA"
+        echo "- kernel_patches: [$PATCHSET_SHA](https://github.com/WildKernels/kernel_patches/commit/$PATCHSET_SHA)" >> "$GITHUB_STEP_SUMMARY"
         git clone --depth=1 https://github.com/terminal-beginner/kernel_kit.git
         # git clone --depth=1 https://github.com/Bouteillepleine/kernel_patches.git -b main bouton_kernel_patches
 

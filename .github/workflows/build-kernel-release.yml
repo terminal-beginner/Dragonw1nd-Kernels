@@ -44,7 +44,12 @@ on:
         description: 'Enter KernelSU Next Branch or commit hash (blank for stable tag)'
         required: true
         type: string
-        default: dev
+        default: '5fcb1bab1b4240f76cc6a76b7402d3bcce43f1f6'
+      kernel_patches_commit:
+        description: 'WildKernels kernel_patches full commit SHA (matched to KSUN/SUSFS)'
+        required: true
+        type: string
+        default: '8a39172af1c1f96d93f41c865cd0ff1ab7e762f2'
       optimize_level:
         description: "Compiler optimization level"
         required: true
@@ -293,6 +298,7 @@ jobs:
           vendor_branch_or_commit: ${{ inputs.vendor_branch_or_commit }}
           optimize_level: ${{ inputs.optimize_level }}
           kernel_uname: ${{ inputs.kernel_uname }}
+          kernel_patches_commit: ${{ inputs.kernel_patches_commit }}
 
       - name: Kernel modifications
         id: _kernel
