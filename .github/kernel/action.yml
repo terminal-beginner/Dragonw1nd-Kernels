@@ -73,25 +73,43 @@ runs:
     - name: Clone susfs
       if: ${{ inputs.use_susfs == 'true' }}
       shell: bash
+      env:
+        SUSFS_REQUEST: ${{ inputs.susfs_commit_hash_or_branch }}
+        KSUN_REQUEST: ${{ inputs.ksun_branch_or_hash }}
       run: |
         set -euo pipefail
 
-        if [[ -z "${{ inputs.susfs_commit_hash_or_branch }}" ]]; then
-          SUSFS_BRANCH="${{ env.SUSFS_KERNEL_BRANCH }}"
-        else
-          SUSFS_BRANCH="${{ inputs.susfs_commit_hash_or_branch }}"
+        SUSFS_BRANCH="$SUSFS_REQUEST"
+        if [[ -z "$SUSFS_BRANCH" ]]; then
+          SUSFS_BRANCH="$SUSFS_KERNEL_BRANCH"
+          # The screenshot's matched KSUN 33776 / SUSFS 2.4.0 snapshots.
+          # Preserve manual overrides and moving branches for custom KSUN refs.
+          if [[ "$KSUN_REQUEST" == "5fcb1bab1b4240f76cc6a76b7402d3bcce43f1f6" && "$KERNEL_PATCHES_COMMIT" == "8a39172af1c1f96d93f41c865cd0ff1ab7e762f2" ]]; then
+            case "$SUSFS_KERNEL_BRANCH" in
+              gki-android12-5.10) SUSFS_BRANCH=10182e277155b9b9f3875f1578711ab87da3c991 ;;
+              gki-android13-5.15) SUSFS_BRANCH=c5bef918803b70f1852cdd954665cddc1d8d7c6e ;;
+              gki-android14-6.1) SUSFS_BRANCH=7489a211543e2a2b22f95d3c2f971ba642ecbe31 ;;
+              gki-android15-6.6) SUSFS_BRANCH=07b2a14499589df95de0cec1acb9d65054ba118e ;;
+              gki-android16-6.12) SUSFS_BRANCH=645cbae074d0c2d13490af771ec35326e399e816 ;;
+              *) echo "::warning::No matched snapshot for $SUSFS_KERNEL_BRANCH; using its branch tip" ;;
+            esac
+          fi
         fi
-        echo "Using SUSFS branch: ${SUSFS_BRANCH}"
+        echo "Using SUSFS ref: $SUSFS_BRANCH"
         git clone https://gitlab.com/simonpunk/susfs4ksu.git
         cd susfs4ksu
-        if git rev-parse --verify "origin/${SUSFS_BRANCH}" >/dev/null 2>&1 || git rev-parse --verify "${SUSFS_BRANCH}" >/dev/null 2>&1; then
-          git checkout "${SUSFS_BRANCH}"
-          SUSFS_COMMIT_SHA=$(git rev-parse --short HEAD)
-          echo "SUSFS_COMMIT_SHA=${SUSFS_COMMIT_SHA}" >> ${GITHUB_ENV}
+        if [[ "$SUSFS_BRANCH" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          git cat-file -e "$SUSFS_BRANCH^{commit}" 2>/dev/null || git fetch origin "$SUSFS_BRANCH"
+          git checkout --detach "$SUSFS_BRANCH"
+          [[ "$(git rev-parse HEAD)" == "${SUSFS_BRANCH,,}" ]] || exit 1
+        elif git rev-parse --verify "origin/$SUSFS_BRANCH^{commit}" >/dev/null 2>&1; then
+          git checkout --detach "origin/$SUSFS_BRANCH"
         else
-          echo "Error: SUSFS branch or ref '${SUSFS_BRANCH}' not found."
-          exit 1
+          git checkout --detach "$SUSFS_BRANCH"
         fi
+        SUSFS_COMMIT_SHA=$(git rev-parse HEAD)
+        echo "SUSFS_COMMIT_SHA=$SUSFS_COMMIT_SHA" >> "$GITHUB_ENV"
+        echo "- SUSFS: [$SUSFS_COMMIT_SHA](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SUSFS_COMMIT_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
         ( "${MTIME_CACHE}" -t -d "$(pwd)" -k susfs )
 
@@ -107,18 +125,30 @@ runs:
     - name: Add KernelSU Next
       id: add_ksun
       shell: bash
+      env:
+        KSUN_REQUEST: ${{ inputs.ksun_branch_or_hash }}
       run: |
         set -euo pipefail
         echo "::group::Add KernelSU Next"
         cd "${ROOT_DIR}"
         echo "Adding KernelSU Next..."
-        if [[ "${{ inputs.ksun_branch_or_hash }}" = "" ]]; then
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -
+        KSUN_SETUP_REF=dev
+        if [[ "$KSUN_REQUEST" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          KSUN_SETUP_REF="$KSUN_REQUEST"
+        fi
+        if [[ -z "$KSUN_REQUEST" ]]; then
+          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/$KSUN_SETUP_REF/kernel/setup.sh" | bash -
         else
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s "${{ inputs.ksun_branch_or_hash }}"
+          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/$KSUN_SETUP_REF/kernel/setup.sh" | bash -s "$KSUN_REQUEST"
+        fi
+        cd KernelSU-Next
+        # Upstream setup.sh can fall back to its default branch on checkout failure.
+        if [[ "$KSUN_REQUEST" =~ ^[0-9a-fA-F]{40}$ ]] && [[ "$(git rev-parse HEAD)" != "${KSUN_REQUEST,,}" ]]; then
+          echo "::error::KernelSU-Next checkout did not honor requested SHA"
+          exit 1
         fi
         git submodule update --init --recursive
-        cd KernelSU-Next/kernel
+        cd kernel
 
         COMMITS_COUNT=$(git rev-list --count HEAD)
         KSUN_TAG=$(git describe --tags --abbrev=0 2>/dev/null)
@@ -152,6 +182,7 @@ runs:
         echo "ksun_dir=$(pwd)" >> ${GITHUB_ENV}
         KSUN_COMMIT_SHA=$(git rev-parse --short HEAD)
         KSUN_COMMIT_SHA_FULL=$(git rev-parse HEAD)
+        echo "- KernelSU-Next: [$KSUN_COMMIT_SHA_FULL](https://github.com/KernelSU-Next/KernelSU-Next/commit/$KSUN_COMMIT_SHA_FULL)" >> "$GITHUB_STEP_SUMMARY"
         echo "KSUN_COMMIT_SHA=${KSUN_COMMIT_SHA}" >> ${GITHUB_ENV}
         echo "KSUN_COMMIT_SHA_FULL=${KSUN_COMMIT_SHA_FULL}" >> ${GITHUB_ENV}
 
@@ -263,7 +294,7 @@ runs:
                 patch -p1 --forward -i "${WILD_KERNEL_PATCHES}/next/susfs_fix_patches/${susfs_version}/multi_sepolicy_fix.patch"
             fi
             ;;
-          "v2.2.0" | "v2.3.0" | "v2.4.0")
+          "v2.2.0" | "v2.3.0")
             patch -p1 --forward < "${susfs_dir}/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
             for file in $(find ./kernel -maxdepth 2 -name "*.rej" -exec basename {} .rej \;); do
               echo "Patching file: ${file} with fix_${file}.patch"
@@ -273,6 +304,15 @@ runs:
             patch -p1 --forward < "${_susfs_fix_patches}/${susfs_version}/overwrite_hook_mode.patch"
             echo "Patching KSU_TOOLKIT Support for SusFS kernel!"
             patch -p1 --forward < "${_susfs_fix_patches}/${susfs_version}/ksu_toolkit.patch"
+            ;;
+          "v2.4.0")
+            # The upstream enable patch may intentionally leave rejects on KSUN.
+            # Each reject must be handled by a version-matched WildKernels fix;
+            # any unhandled reject stops the build.
+            python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/apply_susfs_24_ksun.py" \
+              --ksun "$ksun_dir" \
+              --enable "$susfs_dir/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" \
+              --fixes "$_susfs_fix_patches/$susfs_version"
             ;;
           *)
             echo "::error::Unsupported SUSFS version: ${susfs_version}"
@@ -296,6 +336,9 @@ runs:
 
         echo "KMI=${KMI} SUBLEVEL=${SUBLEVEL}"
 
+        if [[ "$susfs_version" == "v2.4.0" ]]; then
+          python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/susfs_24_compile_compat.py" pre "$PWD"
+        fi
         python3 "$COMPAT_PY" --stage 1 --root "${ROOT_DIR}/${KERNEL_DIR}" --kmi "${KMI}" --sublevel "${SUBLEVEL}" --soc "${SOC}" --state "${COMPAT_STATE}"
 
         # Stays in the workflow: Python never invokes `patch`.
@@ -307,18 +350,22 @@ runs:
           fi
         fi
 
+        SUSFS_PATCH_FUZZ=2
+        if [[ "$susfs_version" == "v2.4.0" ]]; then
+          SUSFS_PATCH_FUZZ=0
+        fi
         function can_apply() {
-          patch --dry-run --forward --batch -p1 < "$1" >/tmp/susfs-patch-dryrun.log 2>&1
+          patch --dry-run --forward --batch --fuzz="$SUSFS_PATCH_FUZZ" -p1 < "$1" >/tmp/susfs-patch-dryrun.log 2>&1
         }
 
         function apply_patch() {
-          patch --forward --batch -p1 < "$1"
+          patch --forward --batch --fuzz="$SUSFS_PATCH_FUZZ" -p1 < "$1"
         }
 
         if can_apply "${MAIN_PATCH}"; then
           apply_patch "${MAIN_PATCH}"
         else
-          echo "ERROR: main SUSFS patch does not apply cleanly (fuzz=0)" >&2
+          echo "ERROR: main SUSFS patch does not apply cleanly (fuzz=$SUSFS_PATCH_FUZZ)" >&2
           cat /tmp/susfs-patch-dryrun.log >&2
           # If a full alternate patch exists for this branch, dry-run it and
           # apply ONLY that file instead — never apply main then patch .rej output.
@@ -331,6 +378,9 @@ runs:
         fi
 
         python3 "${COMPAT_PY}" --stage 2 --root "${ROOT_DIR}/${KERNEL_DIR}" --kmi "${KMI}" --sublevel "${SUBLEVEL}" --soc "${SOC}" --state "${COMPAT_STATE}"
+        if [[ "$susfs_version" == "v2.4.0" ]]; then
+          python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/susfs_24_compile_compat.py" post "$PWD"
+        fi
 
         echo "FEATURES=${FEATURES:-} susfs" >> "${GITHUB_ENV}"
 
