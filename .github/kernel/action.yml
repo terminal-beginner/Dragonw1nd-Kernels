@@ -619,6 +619,18 @@ runs:
         )
 
         for patch in "${PATCHES[@]}"; do
+          # Keep the vendor-compatible suspend semantics on SM8550.
+          # A global 500 ms wake-lock timeout can prematurely release
+          # userspace wake locks; a 1 s freezer timeout can abort suspend
+          # under load. Neither is a verified battery improvement here.
+          if [[ "$BRANCH" == "oneplus/sm8550" ]]; then
+            case "${patch##*/}" in
+              add_timeout_wakelocks_globally.patch|reduce_freeze_timeout.patch)
+                echo "Skipping unverified suspend override on SM8550: ${patch##*/}"
+                continue
+                ;;
+            esac
+          fi
           if patch -p1 -s -N -F0 --dry-run -i "$patch" >/dev/null 2>&1; then
             echo "Applying patch: ${patch}"
             patch -p1 -N -F0 -i "${patch}"
