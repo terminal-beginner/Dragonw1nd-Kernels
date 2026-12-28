@@ -6,15 +6,17 @@ known WildKernels fix patches are used to resolve its rejects. A failed fix or
 unmapped reject aborts rather than silently building a partial kernel.
 """
 import argparse
+import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-def patch(root, path, *args):
+def patch(root, path, *args, fuzz=0):
     with path.open("rb") as infile:
         return subprocess.run(
-            ["patch", "--batch", "--fuzz=0", "-p1", *args],
+            ["patch", "--batch", f"--fuzz={fuzz}", "-p1", *args],
             cwd=root, stdin=infile, check=False
         ).returncode
 
@@ -49,7 +51,18 @@ def main():
         raise RuntimeError("Pre-existing KSUN rejects; start from a clean checkout")
     available = sorted(fixes.glob("fix_*.patch"))
     touched = {p: paths_in_patch(p) for p in available}
-    rc = patch(root, enable, "--forward")
+    # WildKernels uses GNU patch's default fuzz=2 for the upstream enable
+    # patch. Its follow-up fixes assume that exact intermediate tree.
+    # Only allow this for the tested combination, and verify the final bytes.
+    tested_pair = (
+        os.environ.get("KSUN_COMMIT_SHA_FULL") == "5fcb1bab1b4240f76cc6a76b7402d3bcce43f1f6"
+        and os.environ.get("KERNEL_PATCHES_COMMIT") == "8a39172af1c1f96d93f41c865cd0ff1ab7e762f2"
+        and hashlib.sha256(enable.read_bytes()).hexdigest()
+        == "8367a4ed2f46c509c3c1cd421e747f6a815dd424338ce3ed226d2b647f9d89fc"
+    )
+    if tested_pair:
+        print("Using tested upstream enable-patch context tolerance (fuzz=2); all fixes remain fuzz=0", flush=True)
+    rc = patch(root, enable, "--forward", fuzz=2 if tested_pair else 0)
     outstanding = rejects(root)
     if rc > 1 or (rc and not outstanding):
         raise RuntimeError("SUSFS enable patch failed without recoverable rejects")
@@ -74,6 +87,19 @@ def main():
         apply_fix(root, fix)
     if rejects(root):
         raise RuntimeError("KSUN rejects remain after compatibility fixes")
+    if tested_pair:
+        files = paths_in_patch(enable)
+        for fix in [*available, *mandatory]:
+            if not fix.name.startswith("fix_50_"):
+                files.update(paths_in_patch(fix))
+        manifest = "".join(
+            f"{rel} {hashlib.sha256((root / rel).read_bytes()).hexdigest()}\n"
+            for rel in sorted(files)
+        )
+        digest = hashlib.sha256(manifest.encode()).hexdigest()
+        if len(files) != 32 or digest != "cd99d5a4cba06af7b48756a8e39895faef0ad18b55170bd2717f41d6e74a9543":
+            raise RuntimeError(f"Patched KSUN tree differs from verified upstream result: {digest}")
+        print(f"Verified {len(files)} patched source files: {digest}", flush=True)
     print("SUSFS 2.4 KSUN patch stage complete (no unresolved rejects)")
 
 if __name__ == "__main__":
