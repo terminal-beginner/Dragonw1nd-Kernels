@@ -20,6 +20,10 @@ inputs:
     required: false
     type: string
     default: ""
+  droidspaces_limits:
+    description: "Experimental Fresh16 resource limits (off/pids/cfs/both)"
+    required: false
+    default: both
   github_token:
     required: true
     type: string
@@ -684,6 +688,8 @@ runs:
 
     - name: Add Other configs
       shell: bash
+      env:
+        DS_LIMITS_MODE: ${{ inputs.droidspaces_limits }}
       run: |
         set -euo pipefail
         echo "::group::Adding other configs..."
@@ -817,9 +823,40 @@ runs:
                   -e CONFIG_USER_NS \
                   -e CONFIG_MACVLAN \
                   -e CONFIG_IP6_NF_NAT \
-                  -e CONFIG_IP6_NF_TARGET_MASQUERADE \
-                  -e CONFIG_CFS_BANDWIDTH \
-                  -e CONFIG_CGROUP_PIDS
+                  -e CONFIG_IP6_NF_TARGET_MASQUERADE
+
+        # Native switches grow GKI-visible structures on Fresh16. Use only the
+        # separately committed side-storage implementation, when present.
+        if [[ "$BRANCH" == "oneplus/sm8550" ]] &&
+           grep -qx 'config DS_CFS_BANDWIDTH' init/Kconfig &&
+           grep -qx 'config DS_CGROUP_PIDS' init/Kconfig; then
+          ./scripts/config --file arch/arm64/configs/kernel.config \
+            -d CONFIG_CFS_BANDWIDTH \
+            -d CONFIG_CGROUP_PIDS \
+            -d CONFIG_DS_CFS_BANDWIDTH \
+            -d CONFIG_DS_CGROUP_PIDS \
+            -e CONFIG_MODVERSIONS
+          case "$DS_LIMITS_MODE" in
+            off) ;;
+            pids)
+              ./scripts/config --file arch/arm64/configs/kernel.config -e CONFIG_DS_CGROUP_PIDS
+              ;;
+            cfs)
+              ./scripts/config --file arch/arm64/configs/kernel.config -e CONFIG_DS_CFS_BANDWIDTH
+              ;;
+            both)
+              ./scripts/config --file arch/arm64/configs/kernel.config -e CONFIG_DS_CFS_BANDWIDTH -e CONFIG_DS_CGROUP_PIDS
+              ;;
+            *) echo "::error::Invalid Droidspaces limits mode: $DS_LIMITS_MODE"; exit 1 ;;
+          esac
+          if [[ "$DS_LIMITS_MODE" != off ]]; then
+            echo "FEATURES=${FEATURES:-} ds_limits_experimental" >> "$GITHUB_ENV"
+            echo "::warning::Fresh16 experimental resource limits ($DS_LIMITS_MODE); ABI and boot testing required"
+          fi
+          echo "- Fresh16 resource limit test mode: $DS_LIMITS_MODE" >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "Leaving native CFS bandwidth and PID controller at baseline defaults"
+        fi
 
         echo "Other configs added ✅"
         echo "::endgroup::"
