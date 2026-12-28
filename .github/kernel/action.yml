@@ -342,6 +342,36 @@ runs:
 
         if [[ "$susfs_version" == "v2.4.0" ]]; then
           python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/susfs_24_compile_compat.py" pre "$PWD"
+          # Fresh16 has an extra PGO setting between the upstream Makefile
+          # hunk's context lines. Preserve it and adapt only that hunk of
+          # this exact SUSFS snapshot; the complete patch still uses fuzz=0.
+          if [[ "$KMI" == "android13-5.15" && "$SUSFS_COMMIT_SHA" == "c5bef918803b70f1852cdd954665cddc1d8d7c6e" ]] && grep -qxF 'PGO_PROFILE_xattr.o := n' fs/Makefile; then
+            ADAPTED_PATCH="$RUNNER_TEMP/susfs-2.4-android13-5.15-pgo.patch"
+            python3 - "$MAIN_PATCH" "$ADAPTED_PATCH" <<'PY'
+        import hashlib
+        import re
+        import sys
+        from pathlib import Path
+
+        source, destination = map(Path, sys.argv[1:])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != "9064f384079044997d118fc35afd90209d75bd50aef3a865b1133bd5414bf15c":
+            raise SystemExit("Unexpected SUSFS 5.15 patch digest")
+        patch = data.decode()
+        section = re.search(r"(?ms)^diff --git a/fs/Makefile b/fs/Makefile\n.*?(?=^diff --git )", patch)
+        if section is None:
+            raise SystemExit("SUSFS Makefile patch section not found")
+        old = section.group()
+        if old.count("@@ -18,6 +18,8 @@") != 1 or old.count(" ifeq ($(CONFIG_BLOCK),y)\n") != 1:
+            raise SystemExit("Unexpected SUSFS Makefile hunk")
+        new = old.replace("@@ -18,6 +18,8 @@", "@@ -18,8 +18,10 @@").replace(
+            " ifeq ($(CONFIG_BLOCK),y)\n", " PGO_PROFILE_xattr.o := n\n \n ifeq ($(CONFIG_BLOCK),y)\n"
+        )
+        destination.write_text(patch[:section.start()] + new + patch[section.end():])
+        print("Adapted SUSFS Makefile hunk to preserve Fresh16 PGO setting")
+        PY
+            MAIN_PATCH="$ADAPTED_PATCH"
+          fi
         fi
         python3 "$COMPAT_PY" --stage 1 --root "${ROOT_DIR}/${KERNEL_DIR}" --kmi "${KMI}" --sublevel "${SUBLEVEL}" --soc "${SOC}" --state "${COMPAT_STATE}"
 
