@@ -1906,6 +1906,14 @@ runs:
         python3 "${GITHUB_WORKSPACE}/scripts/audit_dlkm_modules.py" \
           --out-dir "${OUT_DIR}" --dist-dir "${DIST_DIR}"
 
+    - name: Inventory Aston kernel ABI and selected layouts
+      if: ${{ env.CODENAME == 'aston' }}
+      shell: bash
+      run: |
+        # This is report-only; missing debug data is explicitly marked.
+        python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
+          --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json"
+
     - name: Hash distribution artifacts
       id: hash
       shell: bash
