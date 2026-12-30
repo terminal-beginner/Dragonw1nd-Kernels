@@ -50,6 +50,8 @@ class Audit:
         self.modules = defaultdict(lambda: defaultdict(list))
         self.builtins = set()
         self.symvers = defaultdict(set)
+        self.symbol_providers = defaultdict(set)
+        self.unknown_imports = defaultdict(set)
         self.issues = []
         self.notes = []
         self.crc_checked = 0
@@ -100,6 +102,10 @@ class Audit:
                     cols = l.split()
                     if len(cols) >= 2 and re.fullmatch(r"0x[0-9a-fA-F]+", cols[0]):
                         self.symvers[cols[1]].add(int(cols[0], 16))
+                        if len(cols) >= 3:
+                            # Module.symvers names a kernel image or the module
+                            # exporting the symbol, usually without .ko.
+                            self.symbol_providers[cols[1]].add(name(cols[2]))
         if not self.symvers:
             self.warn("No Module.symvers found; symbol CRC audit unavailable")
 
@@ -156,21 +162,29 @@ class Audit:
             for n, entries in mods.items():
                 copies[n].extend(entries)
         magic = defaultdict(int)
+        import_cache = {}
         checked_digests = set()
+        allowed = {
+            "vendor_boot": ["vendor_boot"],
+            "system_dlkm": ["system_dlkm", "vendor_boot"],
+            "vendor_dlkm": ["vendor_dlkm", "vendor_boot", "system_dlkm"],
+        }
         for n, mods in sorted(copies.items()):
             if len({m.digest for m in mods}) > 1:
                 self.warn(f"Different copies of {n}: " +
                           ", ".join(f"{m.part} ({m.vermagic})" for m in mods))
             for m in mods:
                 magic[m.vermagic] += 1
-                if not self.symvers or m.digest in checked_digests:
-                    continue
+                if m.digest not in import_cache:
+                    try:
+                        import_cache[m.digest] = command(
+                            "modprobe", "--show-modversions", str(m.path))
+                    except (OSError, subprocess.CalledProcessError) as exc:
+                        self.warn(f"Cannot read version CRCs for {m.part}/{m.path.name}: {exc}")
+                        import_cache[m.digest] = ""
+                imports = import_cache[m.digest]
+                first_copy = m.digest not in checked_digests
                 checked_digests.add(m.digest)
-                try:
-                    imports = command("modprobe", "--show-modversions", str(m.path))
-                except (OSError, subprocess.CalledProcessError) as exc:
-                    self.warn(f"Cannot read version CRCs for {m.part}/{m.path.name}: {exc}")
-                    continue
                 for row in imports.splitlines():
                     cols = row.split()
                     if len(cols) != 2 or not re.fullmatch(r"0x[0-9a-fA-F]+", cols[0]):
@@ -178,23 +192,41 @@ class Audit:
                     crc, sym = int(cols[0], 16), cols[1]
                     expected = self.symvers.get(sym)
                     if not expected:
-                        self.crc_unknown += 1
+                        if first_copy:
+                            self.crc_unknown += 1
+                        self.unknown_imports[sym].add(f"{m.part}/{m.path.name}")
                         continue
-                    self.crc_checked += 1
-                    if crc not in expected:
-                        self.crc_mismatch += 1
-                        self.warn(f"CRC mismatch {m.part}/{m.path.name}: {sym} "
-                                  f"0x{crc:08x}, built {', '.join(f'0x{x:08x}' for x in sorted(expected))}")
-                    elif len(expected) > 1:
-                        self.crc_conflict += 1
-                        self.warn(f"Ambiguous CRC providers for {sym}: " +
-                                  ", ".join(f"0x{x:08x}" for x in sorted(expected)))
+                    if first_copy:
+                        self.crc_checked += 1
+                        if crc not in expected:
+                            self.crc_mismatch += 1
+                            self.warn(f"CRC mismatch {m.part}/{m.path.name}: {sym} "
+                                      f"0x{crc:08x}, built {', '.join(f'0x{x:08x}' for x in sorted(expected))}")
+                        elif len(expected) > 1:
+                            self.crc_conflict += 1
+                            self.warn(f"Ambiguous CRC providers for {sym}: " +
+                                      ", ".join(f"0x{x:08x}" for x in sorted(expected)))
+                    providers = self.symbol_providers.get(sym, set())
+                    # A symbol exported by a built-in module belongs to
+                    # vmlinux. Otherwise at least one known provider should
+                    # be staged in a partition available to the importer.
+                    if providers and not any(
+                        provider == "vmlinux" or provider in self.builtins
+                        or self.available(provider, allowed[m.part])
+                        for provider in providers
+                    ):
+                        self.warn(f"Known symbol provider unavailable to {m.part}/{m.path.name}: "
+                                  f"{sym} ({', '.join(sorted(providers))})")
 
         self.notes.append("Vermagic inventory (a release-string difference is not by itself an ABI error):")
         for key, count in sorted(magic.items()):
             self.notes.append(f"  {count}: {key}")
         self.notes.append(f"Known CRC comparisons={self.crc_checked}, mismatches={self.crc_mismatch}, "
                           f"ambiguous={self.crc_conflict}, imports absent from these symvers={self.crc_unknown}")
+        if self.unknown_imports:
+            self.notes.append("Imports missing from supplied Module.symvers (not proof of unresolved load):")
+            for sym, importers in sorted(self.unknown_imports.items()):
+                self.notes.append(f"  {sym}: {', '.join(sorted(importers))}")
         self.notes.append("No full ABI type-layout comparison or device boot/recovery test performed.")
 
     def run(self):
