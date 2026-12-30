@@ -342,34 +342,12 @@ runs:
 
         if [[ "$susfs_version" == "v2.4.0" ]]; then
           python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/susfs_24_compile_compat.py" pre "$PWD"
-          # Fresh16 has an extra PGO setting between the upstream Makefile
-          # hunk's context lines. Preserve it and adapt only that hunk of
-          # this exact SUSFS snapshot; the complete patch still uses fuzz=0.
-          if [[ "$KMI" == "android13-5.15" && "$SUSFS_COMMIT_SHA" == "c5bef918803b70f1852cdd954665cddc1d8d7c6e" ]] && grep -qxF 'PGO_PROFILE_xattr.o := n' fs/Makefile; then
-            ADAPTED_PATCH="$RUNNER_TEMP/susfs-2.4-android13-5.15-pgo.patch"
-            python3 - "$MAIN_PATCH" "$ADAPTED_PATCH" <<'PY'
-        import hashlib
-        import re
-        import sys
-        from pathlib import Path
-
-        source, destination = map(Path, sys.argv[1:])
-        data = source.read_bytes()
-        if hashlib.sha256(data).hexdigest() != "9064f384079044997d118fc35afd90209d75bd50aef3a865b1133bd5414bf15c":
-            raise SystemExit("Unexpected SUSFS 5.15 patch digest")
-        patch = data.decode()
-        section = re.search(r"(?ms)^diff --git a/fs/Makefile b/fs/Makefile\n.*?(?=^diff --git )", patch)
-        if section is None:
-            raise SystemExit("SUSFS Makefile patch section not found")
-        old = section.group()
-        if old.count("@@ -18,6 +18,8 @@") != 1 or old.count(" ifeq ($(CONFIG_BLOCK),y)\n") != 1:
-            raise SystemExit("Unexpected SUSFS Makefile hunk")
-        new = old.replace("@@ -18,6 +18,8 @@", "@@ -18,8 +18,10 @@").replace(
-            " ifeq ($(CONFIG_BLOCK),y)\n", " PGO_PROFILE_xattr.o := n\n \n ifeq ($(CONFIG_BLOCK),y)\n"
-        )
-        destination.write_text(patch[:section.start()] + new + patch[section.end():])
-        print("Adapted SUSFS Makefile hunk to preserve Fresh16 PGO setting")
-        PY
+          # Adapt only the pinned 5.15 snapshot, preserving ACK stable fixes
+          # and Fresh16 PGO. The full patch must still pass a fuzz=0 dry-run.
+          if [[ "$KMI" == "android13-5.15" && "$SUSFS_COMMIT_SHA" == "c5bef918803b70f1852cdd954665cddc1d8d7c6e" ]]; then
+            ADAPTED_PATCH="$RUNNER_TEMP/susfs-2.4-android13-5.15-adapted.patch"
+            python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/adapt_susfs_24_515.py" \
+              "$PWD" "$MAIN_PATCH" "$ADAPTED_PATCH"
             MAIN_PATCH="$ADAPTED_PATCH"
           fi
         fi
@@ -545,10 +523,30 @@ runs:
           # We don't need to handle this actually but just in case if someone left an empty dir
           shopt -s nullglob
 
+          # The optimized boot decompressor requires the ARMv8 LZ4 library,
+          # not merely CONFIG_ARM64/NEON. Verify the declaration, implementation
+          # and build rule before applying the dependent patch.
+          lz4_accel_ready() {
+            grep -qF '../../lib/lz4/lz4.h' include/linux/lz4.h &&
+              grep -qF 'LZ4_arm64_decompress_safe(' lib/lz4/lz4.h &&
+              grep -qF 'EXPORT_SYMBOL(LZ4_arm64_decompress_safe);' lib/lz4/lz4.c &&
+              grep -Eq '^obj-y[[:space:]]*\+=[[:space:]]*lz4\.o([[:space:]]|$)' lib/lz4/Makefile
+          }
+
           for patch in "${KERNEL_KIT}/kernel_patches/${CODENAME}-${OS_SHORT}/common"/*.patch; do
-            if patch -p1 -s -N -F0 --dry-run -i "$patch" >/dev/null 2>&1; then
+            patch_name="${patch##*/}"
+            apply_file="$patch"
+            if [[ "$patch_name" == "lz4_armv8_acceleration.patch" ]]; then
+              apply_file="$RUNNER_TEMP/lz4-armv8-adapted.patch"
+              python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/adapt_lz4_armv8.py" \
+                "$PWD" "$patch" "$apply_file"
+            elif [[ "$patch_name" == "lz4_optimized_decompress.patch" ]] && ! lz4_accel_ready; then
+              echo "::warning::Skipping $patch_name: ARMv8 LZ4 provider unavailable; keeping stock safe decompressor"
+              continue
+            fi
+            if patch -p1 -s -N -F0 --batch --dry-run -i "$apply_file" >/dev/null 2>&1; then
               echo "Applying patch: ${patch}"
-              patch -p1 -N -F0 -i "${patch}"
+              patch -p1 -N -F0 --batch -i "$apply_file"
             else
               echo "Skipping patch (conflicts or already applied): ${patch}"
             fi
@@ -995,3 +993,4 @@ runs:
 
         echo "Traffic schedulers (qdisc) enabled ✅"
         echo "::endgroup::"
+
