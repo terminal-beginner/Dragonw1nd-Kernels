@@ -50,6 +50,40 @@ class TestAudit(unittest.TestCase):
             self.assertEqual(audit.crc_checked, 4)
             self.assertEqual(audit.crc_mismatch, 1)
 
+    def test_symbol_provider_phase_and_unknown_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            dist = pathlib.Path(tmp) / "dist"
+            dist.mkdir()
+            audit = audit_module.Audit(out, dist)
+            for root in audit.parts.values():
+                root.mkdir(parents=True)
+                (root / "modules.load").write_text("")
+            boot = audit.parts["vendor_boot"]
+            vendor = audit.parts["vendor_dlkm"]
+            (boot / "driver.ko").write_bytes(b"same-driver")
+            (vendor / "driver.ko").write_bytes(b"same-driver")
+            (vendor / "provider.ko").write_bytes(b"provider")
+            (dist / "Module.symvers").write_text(
+                "0x00000001\tprovided\tdrivers/input/provider\tEXPORT_SYMBOL\n"
+            )
+
+            def kmod(*args):
+                n = pathlib.Path(args[-1]).stem
+                if args[0] == "modinfo":
+                    return f"name: {n}\0depends: \0vermagic: 5.15 SMP modversions aarch64\0"
+                if n == "driver":
+                    return "0x00000001\tprovided\n0x00000002\tqts_client_register\n"
+                return ""
+
+            with patch.object(audit_module, "command", kmod):
+                report = audit.run()
+            self.assertIn("Known symbol provider unavailable to vendor_boot/driver.ko: provided (provider)", report)
+            self.assertNotIn("Known symbol provider unavailable to vendor_dlkm/driver.ko", report)
+            self.assertIn("qts_client_register: vendor_boot/driver.ko, vendor_dlkm/driver.ko", report)
+            self.assertEqual(audit.crc_checked, 1)
+            self.assertEqual(audit.crc_unknown, 1)
+
     def test_normalize_module_names(self):
         self.assertEqual(audit_module.name("/vendor/lib/modules/nt36xxx-i2c.ko.xz"), "nt36xxx_i2c")
 
