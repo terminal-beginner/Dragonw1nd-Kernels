@@ -24,6 +24,12 @@
     "os": "OxygenOS 16",
     "os_short": "oos16"
   },
+  "manifest_oos16_custom_227": {
+    "url": "https://raw.githubusercontent.com/terminal-beginner/kernel_kit/refs/heads/main/kernel_manifest/oneplus/oneplus_12r_b_custom_227.xml",
+    "os": "OxygenOS 16",
+    "os_short": "oos16",
+    "cache_suffix": "-fresh16-227"
+  },
   "android_version": "android13",
   "kernel_version": "5.15",
   "hmbird": false

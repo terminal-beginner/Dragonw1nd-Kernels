@@ -444,7 +444,7 @@ runs:
       uses: actions/cache/restore@v5
       with:
         path: ${{ env.OUT_DIR }}
-        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}
+        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }}
 
     - name: Fast build mtime hack
       shell: bash

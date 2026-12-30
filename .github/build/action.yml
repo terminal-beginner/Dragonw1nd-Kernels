@@ -823,13 +823,13 @@ runs:
             find "${OUT_DIR}/msm-kernel/modules_staging/lib/modules" -mindepth 1 -maxdepth 1 -type d ! -name "${msm_kernel_release}" -exec rm -rfv {} +
         fi
 
-        gh cache delete cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }} || true
+        gh cache delete cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }} || true
 
     - name: Save build cache
       uses: actions/cache/save@v5
       with:
         path: ${{ env.OUT_DIR }}
-        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}
+        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }}
 
     - name: Create Kernel ZIP
       id: create_ak3_zip
