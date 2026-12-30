@@ -7,6 +7,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      aston_abi_baseline_run:
+        description: 'Optional known-good Aston 5.15.227 workflow run ID for ABI comparison'
+        required: false
+        type: string
+        default: ''
       release_type:
         description: 'Select type of Github release?'
         required: true
@@ -326,6 +331,7 @@ jobs:
         id: build
         uses: ./.github/build
         env:
+          ASTON_ABI_BASELINE_RUN: ${{ inputs.aston_abi_baseline_run }}
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_COMPILERCHECK: "content"
           CCACHE_NOHASHDIR: "true"

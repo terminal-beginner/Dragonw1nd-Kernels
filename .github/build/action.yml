@@ -475,11 +475,42 @@ runs:
             set +x
         fi
 
+        # Keep privileged Android BPF available. Value 2 is reversible by userspace;
+        # never force the irreversible sysctl value 1 at boot.
+        if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
+          "${KERNEL_DIR}/scripts/config" --file "${OUT}/.config" -e BPF_UNPRIV_DEFAULT_OFF
+          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig )
+          grep -qx 'CONFIG_BPF_UNPRIV_DEFAULT_OFF=y' "${OUT}/.config"
+        fi
+
         echo " Building Kernel"
         set -x
         ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" ${AFDO_FLAG:+"${AFDO_FLAG}"} O="${OUT}" ${MAKE_GOALS} )
         set +x
         _line
+
+        # Validate experimental code with the real ARM64 toolchain in a distinct
+        # output directory, without enabling either option in the shipped Image.
+        if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
+          mkdir -p "${DIST_DIR}/debug"
+          test_out=$(mktemp -d "${OUT_DIR}/aston-arm64-check.XXXXXX")
+          if (
+            cp "${OUT}/.config" "$test_out/.config" &&
+            "${KERNEL_DIR}/scripts/config" --file "$test_out/.config" \
+              -e LIST_LRU_DYNAMIC_MEMCG -e ARM64_RECLAIM_TLB_BATCH &&
+            make -C "${KERNEL_DIR}" "${MAKE_FLAGS[@]}" O="$test_out" olddefconfig &&
+            grep -qx 'CONFIG_LIST_LRU_DYNAMIC_MEMCG=y' "$test_out/.config" &&
+            grep -qx 'CONFIG_ARM64_RECLAIM_TLB_BATCH=y' "$test_out/.config" &&
+            make -C "${KERNEL_DIR}" "${MAKE_FLAGS[@]}" ${AFDO_FLAG:+"${AFDO_FLAG}"} \
+              O="$test_out" mm/list_lru.o mm/memcontrol.o mm/rmap.o
+          ) > "${DIST_DIR}/debug/aston-arm64-experimental.log" 2>&1; then
+            echo "ARM64 experimental object compile: PASS" | tee "${DIST_DIR}/debug/aston-arm64-experimental.status"
+          else
+            echo "ARM64 experimental object compile: FAIL (production config unchanged)" | tee "${DIST_DIR}/debug/aston-arm64-experimental.status"
+            echo "::warning::ARM64 experimental compile failed; inspect aston-arm64-experimental.log"
+          fi
+          rm -rf -- "$test_out"
+        fi
 
         MAKE_GOALS="modules_install"
         MODULES_STAGING_DIR="${OUT_DIR}/gki-kernel/modules_staging"
@@ -1916,9 +1947,27 @@ runs:
       if: ${{ env.CODENAME == 'aston' }}
       shell: bash
       run: |
-        # This is report-only; missing debug data is explicitly marked.
+        # Compare against an explicitly selected known-good run, never an
+        # arbitrary 5.15.211 or differently configured build.
+        mkdir -p "${DIST_DIR}/debug"
+        args=()
+        if [[ -n "${ASTON_ABI_BASELINE_RUN:-}" ]]; then
+          baseline_dir=$(mktemp -d)
+          if [[ "${ASTON_ABI_BASELINE_RUN}" =~ ^[0-9]+$ ]] &&
+             gh run download "${ASTON_ABI_BASELINE_RUN}" --repo "${GITHUB_REPOSITORY}" \
+               --name "${CODENAME}-${OS_SHORT}-debug_kit" --dir "$baseline_dir" &&
+             [[ -f "$baseline_dir/aston-abi-report.json" ]]; then
+            args+=(--baseline "$baseline_dir/aston-abi-report.json")
+            echo "Baseline run: ${ASTON_ABI_BASELINE_RUN}" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+          else
+            echo "Baseline unavailable; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+            echo "::warning::ABI baseline run could not be downloaded; inventory only"
+          fi
+        else
+          echo "No known-good baseline run selected; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+        fi
         python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
-          --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json"
+          --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json" "${args[@]}"
 
     - name: Hash distribution artifacts
       id: hash
