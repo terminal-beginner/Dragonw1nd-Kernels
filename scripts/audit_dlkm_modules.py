@@ -30,6 +30,25 @@ def command(*args):
     return proc.stdout
 
 
+def parse_modinfo(output):
+    """Parse kmod's NUL-delimited key=value records and legacy key: value.
+
+    With -0, upstream kmod uses '=' instead of the normal ':' separator.
+    Split only at the first separator after the field name; metadata values
+    (aliases, descriptions and module parameters) can contain either one.
+    Some implementations still return colon-delimited or newline records.
+    """
+    fields = {}
+    records = output.split("\0") if "\0" in output else output.splitlines()
+    for record in records:
+        match = re.fullmatch(r"\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*(.*)",
+                             record, flags=re.DOTALL)
+        if match:
+            key, value = match.groups()
+            fields[key] = value.strip()
+    return fields
+
+
 @dataclass
 class Mod:
     path: Path
@@ -58,6 +77,9 @@ class Audit:
         self.crc_unknown = 0
         self.crc_mismatch = 0
         self.crc_conflict = 0
+        self.metadata_parsed = 0
+        self.metadata_unavailable = 0
+        self.missing_vermagic = 0
 
     def warn(self, msg):
         if msg not in self.issues:
@@ -72,18 +94,24 @@ class Audit:
                 if not p.is_file() or not MODULE_SUFFIX.search(p.name):
                     continue
                 try:
-                    fields = {}
-                    for line in command("modinfo", "-0", str(p)).split("\0"):
-                        key, sep, value = line.partition(":")
-                        if sep:
-                            fields[key.strip()] = value.strip()
+                    fields = parse_modinfo(command("modinfo", "-0", str(p)))
                     n = name(fields.get("name") or p.name)
-                    if not fields.get("vermagic"):
-                        self.warn(f"{part}/{p.name}: missing vermagic")
-                    deps = tuple(name(d) for d in fields.get("depends", "").split(",") if d)
+                    if not fields.keys() & {"filename", "name", "license", "description",
+                                            "depends", "vermagic", "srcversion"}:
+                        self.metadata_unavailable += 1
+                        self.warn(f"{part}/{p.name}: modinfo metadata unavailable or unrecognized")
+                    else:
+                        self.metadata_parsed += 1
+                        if not fields.get("vermagic"):
+                            self.missing_vermagic += 1
+                            self.warn(f"{part}/{p.name}: missing vermagic")
+                        if "depends" not in fields:
+                            self.warn(f"{part}/{p.name}: dependency metadata unavailable")
+                    deps = tuple(name(d) for d in fields.get("depends", "").split(",") if d.strip())
                     digest = hashlib.sha256(p.read_bytes()).hexdigest()
                     self.modules[part][n].append(Mod(p, part, fields.get("vermagic", ""), deps, digest))
                 except (OSError, subprocess.CalledProcessError) as exc:
+                    self.metadata_unavailable += 1
                     self.warn(f"Cannot inspect {part}/{p.name}: {exc}")
 
         builtin_paths = set()
@@ -174,7 +202,7 @@ class Audit:
                 self.warn(f"Different copies of {n}: " +
                           ", ".join(f"{m.part} ({m.vermagic})" for m in mods))
             for m in mods:
-                magic[m.vermagic] += 1
+                magic[m.vermagic or "<missing or unverified>"] += 1
                 if m.digest not in import_cache:
                     try:
                         import_cache[m.digest] = command(
@@ -218,6 +246,9 @@ class Audit:
                         self.warn(f"Known symbol provider unavailable to {m.part}/{m.path.name}: "
                                   f"{sym} ({', '.join(sorted(providers))})")
 
+        self.notes.append(f"Module metadata: parsed={self.metadata_parsed}, "
+                          f"unavailable={self.metadata_unavailable}, "
+                          f"missing vermagic in parsed metadata={self.missing_vermagic}")
         self.notes.append("Vermagic inventory (a release-string difference is not by itself an ABI error):")
         for key, count in sorted(magic.items()):
             self.notes.append(f"  {count}: {key}")

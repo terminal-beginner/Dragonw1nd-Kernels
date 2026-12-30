@@ -38,7 +38,7 @@ class TestAudit(unittest.TestCase):
                 n = pathlib.Path(args[-1]).stem
                 if args[0] == "modinfo":
                     deps = {"driver": "qts", "goodix_ts": "qts,nonexistent", "qts": "system"}.get(n, "")
-                    return f"name: {n}\0depends: {deps}\0vermagic: 5.15 SMP modversions aarch64\0"
+                    return f"name={n}\0depends={deps}\0vermagic=5.15 SMP modversions aarch64\0"
                 return "0x00000002\tknown_sym\n" if n == "goodix_ts" else "0x00000001\tknown_sym\n"
 
             with patch.object(audit_module, "command", kmod):
@@ -47,6 +47,9 @@ class TestAudit(unittest.TestCase):
             self.assertIn("modules.load (vendor_dlkm): unavailable dependency goodix_ts -> nonexistent", report)
             self.assertIn("CRC mismatch vendor_dlkm/goodix_ts.ko: known_sym", report)
             self.assertNotIn("unavailable dependency goodix_ts -> qts", report)
+            self.assertNotIn("missing vermagic", "\n".join(audit.issues))
+            self.assertIn("Module metadata: parsed=4, unavailable=0, missing vermagic in parsed metadata=0", report)
+            self.assertIn("4: 5.15 SMP modversions aarch64", report)
             self.assertEqual(audit.crc_checked, 4)
             self.assertEqual(audit.crc_mismatch, 1)
 
@@ -83,6 +86,54 @@ class TestAudit(unittest.TestCase):
             self.assertIn("qts_client_register: vendor_boot/driver.ko, vendor_dlkm/driver.ko", report)
             self.assertEqual(audit.crc_checked, 1)
             self.assertEqual(audit.crc_unknown, 1)
+
+    def test_modinfo_formats(self):
+        magic = "5.15.227-android13 SMP preempt mod_unload modversions aarch64"
+        for output in (
+            f"filename=/tmp/driver.ko\0name=driver\0depends=foo,bar\0vermagic={magic}\0alias=of:N*T*Cvendor:device=a\0",
+            f"filename: /tmp/driver.ko\0name: driver\0depends: foo,bar\0vermagic: {magic}\0alias: of:N*T*Cvendor:device=a\0",
+            f"filename: /tmp/driver.ko\nname: driver\ndepends: foo,bar\nvermagic: {magic}\nalias: of:N*T*Cvendor:device=a\n",
+        ):
+            with self.subTest(output=output):
+                fields = audit_module.parse_modinfo(output)
+                self.assertEqual(fields["vermagic"], magic)
+                self.assertEqual(fields["depends"], "foo,bar")
+                self.assertEqual(fields["alias"], "of:N*T*Cvendor:device=a")
+        self.assertEqual(audit_module.parse_modinfo("depends=\0"), {"depends": ""})
+        self.assertEqual(audit_module.parse_modinfo("unexpected format"), {})
+
+    def test_missing_vs_unrecognized_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            dist = pathlib.Path(tmp) / "dist"
+            dist.mkdir()
+            audit = audit_module.Audit(out, dist)
+            for root in audit.parts.values():
+                root.mkdir(parents=True)
+                (root / "modules.load").write_text("")
+            boot = audit.parts["vendor_boot"]
+            for module in ("missing", "unknown", "valid"):
+                (boot / f"{module}.ko").write_bytes(module.encode())
+
+            def kmod(*args):
+                if args[0] != "modinfo":
+                    return ""
+                n = pathlib.Path(args[-1]).stem
+                return {
+                    "missing": "name=missing\0depends=\0license=GPL\0",
+                    "unknown": "unrecognized output",
+                    "valid": "name=valid\0depends=\0vermagic=5.15 SMP modversions aarch64\0",
+                }[n]
+
+            with patch.object(audit_module, "command", kmod):
+                report = audit.run()
+            self.assertIn("vendor_boot/missing.ko: missing vermagic", report)
+            self.assertIn("vendor_boot/unknown.ko: modinfo metadata unavailable or unrecognized", report)
+            self.assertNotIn("vendor_boot/unknown.ko: missing vermagic", report)
+            self.assertNotIn("vendor_boot/valid.ko: missing vermagic", report)
+            self.assertEqual(audit.metadata_parsed, 2)
+            self.assertEqual(audit.metadata_unavailable, 1)
+            self.assertEqual(audit.missing_vermagic, 1)
 
     def test_normalize_module_names(self):
         self.assertEqual(audit_module.name("/vendor/lib/modules/nt36xxx-i2c.ko.xz"), "nt36xxx_i2c")
