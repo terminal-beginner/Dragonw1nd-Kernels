@@ -1897,6 +1897,15 @@ runs:
         cp "${vendor_dlkm_modules_load}" "${DIST_DIR}/vendor_dlkm.modules.load" 
         tar -czf "${DIST_DIR}/vendor_dlkm_archive.tar.gz" -C "${VENDOR_DLKM_STAGING_DIR}" .
 
+    - name: Audit Aston DLKM dependencies and module CRCs
+      if: ${{ inputs.compile_dlkm == 'true' && env.CODENAME == 'aston' }}
+      shell: bash
+      run: |
+        # Start report-only to expose existing device/module packaging issues
+        # without changing vendor_boot, recovery or module load semantics.
+        python3 "${GITHUB_WORKSPACE}/scripts/audit_dlkm_modules.py" \
+          --out-dir "${OUT_DIR}" --dist-dir "${DIST_DIR}"
+
     - name: Hash distribution artifacts
       id: hash
       shell: bash

@@ -1,0 +1,58 @@
+import importlib.util
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+path = pathlib.Path(__file__).resolve().parents[1] / "audit_dlkm_modules.py"
+spec = importlib.util.spec_from_file_location("audit_dlkm_modules", path)
+audit_module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = audit_module
+spec.loader.exec_module(audit_module)
+
+
+class TestAudit(unittest.TestCase):
+    def test_dependency_crc_and_recovery_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            dist = pathlib.Path(tmp) / "dist"
+            dist.mkdir()
+            audit = audit_module.Audit(out, dist)
+            for root in audit.parts.values():
+                root.mkdir(parents=True)
+                (root / "modules.load").write_text("")
+            boot = audit.parts["vendor_boot"]
+            vendor = audit.parts["vendor_dlkm"]
+            system = audit.parts["system_dlkm"]
+            (boot / "driver.ko").write_bytes(b"boot")
+            (vendor / "qts.ko").write_bytes(b"qts")
+            (vendor / "goodix_ts.ko").write_bytes(b"goodix")
+            (system / "system.ko").write_bytes(b"system")
+            (boot / "modules.load.recovery").write_text("driver.ko\n")
+            (vendor / "modules.load").write_text("goodix_ts.ko\n")
+            (system / "modules.load").write_text("system.ko\n")
+            (dist / "Module.symvers").write_text("0x00000001\tknown_sym\tvmlinux\tEXPORT_SYMBOL\n")
+
+            def kmod(*args):
+                n = pathlib.Path(args[-1]).stem
+                if args[0] == "modinfo":
+                    deps = {"driver": "qts", "goodix_ts": "qts,nonexistent", "qts": "system"}.get(n, "")
+                    return f"name: {n}\0depends: {deps}\0vermagic: 5.15 SMP modversions aarch64\0"
+                return "0x00000002\tknown_sym\n" if n == "goodix_ts" else "0x00000001\tknown_sym\n"
+
+            with patch.object(audit_module, "command", kmod):
+                report = audit.run()
+            self.assertIn("modules.load.recovery (vendor_boot): unavailable dependency driver -> qts", report)
+            self.assertIn("modules.load (vendor_dlkm): unavailable dependency goodix_ts -> nonexistent", report)
+            self.assertIn("CRC mismatch vendor_dlkm/goodix_ts.ko: known_sym", report)
+            self.assertNotIn("unavailable dependency goodix_ts -> qts", report)
+            self.assertEqual(audit.crc_checked, 4)
+            self.assertEqual(audit.crc_mismatch, 1)
+
+    def test_normalize_module_names(self):
+        self.assertEqual(audit_module.name("/vendor/lib/modules/nt36xxx-i2c.ko.xz"), "nt36xxx_i2c")
+
+
+if __name__ == "__main__":
+    unittest.main()
