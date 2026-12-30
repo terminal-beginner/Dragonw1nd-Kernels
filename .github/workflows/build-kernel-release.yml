@@ -7,8 +7,14 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      aston_memory_experiments:
+        description: 'Aston 5.15.227 test build: List-LRU / TLB batching (not production validated)'
+        required: true
+        type: choice
+        options: ["off", list_lru, tlb, both]
+        default: "off"
       aston_abi_baseline_run:
-        description: 'Optional known-good Aston 5.15.227 workflow run ID for ABI comparison'
+        description: 'Override the last successful 5.15.227 ABI baseline run (blank uses saved baseline)'
         required: false
         type: string
         default: ''
@@ -160,6 +166,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${{ inputs.aston_memory_experiments }}" != "off" ]]; then
+            if [[ "${{ inputs.model }}" != "OP12R" || "${{ inputs.manifest }}" != "OOS16_CUSTOM_227" || "${{ inputs.release_type }}" != "none" ]]; then
+              echo "::error::Aston experiments require OP12R, OOS16_CUSTOM_227 and release_type=none"
+              exit 1
+            fi
+          fi
           declare -a models=()
           while IFS= read -r -d '' file; do
             model=$(basename "$file" .json)
@@ -332,6 +344,7 @@ jobs:
         uses: ./.github/build
         env:
           ASTON_ABI_BASELINE_RUN: ${{ inputs.aston_abi_baseline_run }}
+          ASTON_MEMORY_EXPERIMENTS: ${{ inputs.aston_memory_experiments }}
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_COMPILERCHECK: "content"
           CCACHE_NOHASHDIR: "true"

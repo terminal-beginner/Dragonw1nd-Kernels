@@ -90,12 +90,28 @@ def compare(old, new):
     return result
 
 
+def validate_baseline_config(path, kernel_version):
+    if not path.is_file() or not re.fullmatch(r"\d+\.\d+\.\d+", kernel_version or ""):
+        return False
+    header = path.read_text(errors="replace").splitlines()[:8]
+    return f"# Linux/arm64 {kernel_version} Kernel Configuration" in header
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--report", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path)
+    p.add_argument("--report", type=Path)
     p.add_argument("--baseline", type=Path)
+    p.add_argument("--validate-baseline-config", type=Path)
+    p.add_argument("--kernel-version")
     args = p.parse_args()
+    if args.validate_baseline_config:
+        if not validate_baseline_config(args.validate_baseline_config, args.kernel_version):
+            p.error("baseline configuration is not the requested ARM64 kernel version")
+        print(f"Baseline configuration verified: ARM64 {args.kernel_version}")
+        return
+    if not args.out_dir or not args.report:
+        p.error("--out-dir and --report are required for inventory")
     report = snapshot(args.out_dir)
     if args.baseline:
         old = json.loads(args.baseline.read_text())
@@ -109,6 +125,16 @@ def main():
         print(f"{name}: {len(table) if table is not None else 'unavailable'} exported symbols")
     print("Layouts:", sum(x["status"] == "available" for x in report["layouts"].values()),
           "/", len(TYPES), "available")
+    if "comparison" in report:
+        print("Baseline comparison:")
+        for name, result in report["comparison"]["symbol_tables"].items():
+            if result["status"] == "compared":
+                print(f"  {name}: removed={len(result['removed'])}, added={len(result['added'])}, "
+                      f"changed_crc={len(result['changed_crc'])}, unverified_crc={len(result['unverified_crc'])}")
+            else:
+                print(f"  {name}: {result['status']}")
+        for name, status in report["comparison"]["layouts"].items():
+            print(f"  {name}: {status}")
 
 
 if __name__ == "__main__":

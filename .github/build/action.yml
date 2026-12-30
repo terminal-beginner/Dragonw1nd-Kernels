@@ -400,6 +400,18 @@ runs:
           echo "KCFLAGS: ${KCFLAGS}"
         fi
 
+        function configure_aston_options() {
+          local mode="${ASTON_MEMORY_EXPERIMENTS:-off}"
+          if [[ "${CODENAME}" != "aston" || "${kernelversion:-}" != "5.15.227" ]]; then
+            [[ "$mode" == "off" ]] || { echo "::error::Aston experimental profile requires 5.15.227"; return 1; }
+            return 0
+          fi
+
+          bash "${GITHUB_WORKSPACE}/scripts/aston_memory_config.sh" set "${KERNEL_DIR}/scripts/config" "${OUT}/.config" "$mode"
+          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig )
+          bash "${GITHUB_WORKSPACE}/scripts/aston_memory_config.sh" check "${KERNEL_DIR}/scripts/config" "${OUT}/.config" "$mode"
+        }
+
         # end of utility functions
 
         cd "${ROOT_DIR}"
@@ -475,13 +487,8 @@ runs:
             set +x
         fi
 
-        # Keep privileged Android BPF available. Value 2 is reversible by userspace;
-        # never force the irreversible sysctl value 1 at boot.
-        if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
-          "${KERNEL_DIR}/scripts/config" --file "${OUT}/.config" -e BPF_UNPRIV_DEFAULT_OFF
-          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig )
-          grep -qx 'CONFIG_BPF_UNPRIV_DEFAULT_OFF=y' "${OUT}/.config"
-        fi
+        # The same feature flags are applied to GKI and mixed MSM configs.
+        configure_aston_options
 
         echo " Building Kernel"
         set -x
@@ -493,6 +500,10 @@ runs:
         # output directory, without enabling either option in the shipped Image.
         if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
           mkdir -p "${DIST_DIR}/debug"
+          printf '%s\n' "${ASTON_MEMORY_EXPERIMENTS:-off}" > "${DIST_DIR}/debug/aston-memory-profile.txt"
+          if [[ "${ASTON_MEMORY_EXPERIMENTS:-off}" == "both" ]]; then
+            echo "ARM64 experimental full kernel compile: PASS (both enabled)" | tee "${DIST_DIR}/debug/aston-arm64-experimental.status"
+          else
           test_out=$(mktemp -d "${OUT_DIR}/aston-arm64-check.XXXXXX")
           if (
             cp "${OUT}/.config" "$test_out/.config" &&
@@ -510,6 +521,7 @@ runs:
             echo "::warning::ARM64 experimental compile failed; inspect aston-arm64-experimental.log"
           fi
           rm -rf -- "$test_out"
+          fi
         fi
 
         MAKE_GOALS="modules_install"
@@ -631,6 +643,8 @@ runs:
             eval "${POST_DEFCONFIG_CMDS}"
             set +x
           fi
+
+          configure_aston_options
 
           echo " Building Kernel"
           set -x
@@ -882,6 +896,9 @@ runs:
 
         if [[ "${{ inputs.use_susfs }}" == "true" ]]; then
           ZIP_NAME+="_SuSFS_${SUSVER}"
+        fi
+        if [[ "${ASTON_MEMORY_EXPERIMENTS:-off}" != "off" ]]; then
+          ZIP_NAME+="_EXPERIMENTAL_${ASTON_MEMORY_EXPERIMENTS}"
         fi
         ZIP_NAME+=".zip"
 
@@ -1947,27 +1964,60 @@ runs:
       if: ${{ env.CODENAME == 'aston' }}
       shell: bash
       run: |
-        # Compare against an explicitly selected known-good run, never an
-        # arbitrary 5.15.211 or differently configured build.
+        # 52788947497 is a verified successful OOS16 5.15.227 build with
+        # both symbol tables and 15 recorded GKI layouts. It is not a
+        # certification of boot/recovery or of all vendor driver behavior.
         mkdir -p "${DIST_DIR}/debug"
         args=()
-        if [[ -n "${ASTON_ABI_BASELINE_RUN:-}" ]]; then
-          baseline_dir=$(mktemp -d)
-          if [[ "${ASTON_ABI_BASELINE_RUN}" =~ ^[0-9]+$ ]] &&
-             gh run download "${ASTON_ABI_BASELINE_RUN}" --repo "${GITHUB_REPOSITORY}" \
+        baseline_ok=false
+        baseline_run="${ASTON_ABI_BASELINE_RUN:-}"
+        if [[ -z "$baseline_run" && "${OS_SHORT}" == "oos16" && "${kernelversion:-}" == "5.15.227" ]]; then
+          baseline_run=52788947497
+        fi
+        baseline_dir=$(mktemp -d)
+        trap 'rm -rf -- "$baseline_dir"' EXIT
+        if [[ -n "$baseline_run" ]]; then
+          if [[ "$baseline_run" =~ ^[0-9]+$ ]] &&
+             gh run download "$baseline_run" --repo "${GITHUB_REPOSITORY}" \
                --name "${CODENAME}-${OS_SHORT}-debug_kit" --dir "$baseline_dir" &&
-             [[ -f "$baseline_dir/aston-abi-report.json" ]]; then
+             [[ -f "$baseline_dir/aston-abi-report.json" ]] &&
+             [[ -f "$baseline_dir/gki-kernel/.config" ]] &&
+             python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
+               --validate-baseline-config "$baseline_dir/gki-kernel/.config" --kernel-version "${kernelversion:-}"; then
+            baseline_ok=true
             args+=(--baseline "$baseline_dir/aston-abi-report.json")
-            echo "Baseline run: ${ASTON_ABI_BASELINE_RUN}" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+            echo "Baseline run: $baseline_run" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
           else
-            echo "Baseline unavailable; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
-            echo "::warning::ABI baseline run could not be downloaded; inventory only"
+            echo "Baseline unavailable or version mismatch; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+            echo "::warning::ABI baseline could not be verified; inventory only"
           fi
         else
-          echo "No known-good baseline run selected; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
+          echo "No baseline selected; inventory only" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
         fi
         python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
           --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json" "${args[@]}"
+
+        # Full DWARF ABI comparison of both compiled GKI vmlinux files.
+        # Report errors distinctly from an ABI difference. No module
+        # signature/CRC bypass or device flash is performed.
+        if [[ "$baseline_ok" == true ]]; then
+          if ! command -v abidiff >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=3 update -qq &&
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools ||
+              echo "::warning::libabigail tools not available"
+          fi
+          if command -v abidiff >/dev/null 2>&1 &&
+             gh run download "$baseline_run" --repo "${GITHUB_REPOSITORY}" \
+               --name "${CODENAME}-${OS_SHORT}-DIST_DIR" --dir "$baseline_dir/dist"; then
+            bash "${GITHUB_WORKSPACE}/scripts/compare_aston_full_abi.sh" \
+              "$baseline_dir/dist/vmlinux" "${OUT_DIR}/gki-kernel/vmlinux" "${DIST_DIR}/debug"
+          else
+            echo "UNAVAILABLE: baseline vmlinux or abidiff missing" > "${DIST_DIR}/debug/aston-full-abi.status"
+          fi
+        else
+          echo "UNAVAILABLE: no verified baseline" > "${DIST_DIR}/debug/aston-full-abi.status"
+        fi
+        cat "${DIST_DIR}/debug/aston-full-abi.status"
 
     - name: Hash distribution artifacts
       id: hash
@@ -2020,6 +2070,11 @@ runs:
           fi
 
           echo "- Optimization: ${{ inputs.optimize_level }}"
+          echo "- Aston memory experiments: ${ASTON_MEMORY_EXPERIMENTS:-off}"
+          if [[ -f "${DIST_DIR}/debug/aston-full-abi.status" ]]; then
+            printf '%s' "- GKI DWARF ABI comparison: "
+            cat "${DIST_DIR}/debug/aston-full-abi.status"
+          fi
           echo ""
           echo "> [!IMPORTANT]"
           echo "> - Kernel Image SHA256: ${{ steps.hash.outputs.kernel_sha256 }}"

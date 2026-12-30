@@ -35,6 +35,15 @@ class AbiTest(unittest.TestCase):
         self.assertEqual(diff["layouts"]["page"], "reported layout differs")
         self.assertEqual(diff["layouts"]["sock"], "not comparable")
 
+    def test_baseline_version_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".config"
+            path.write_text("# Linux/arm64 5.15.227 Kernel Configuration\nCONFIG_ARM64=y\n")
+            self.assertTrue(abi.validate_baseline_config(path, "5.15.227"))
+            self.assertFalse(abi.validate_baseline_config(path, "5.15.211"))
+            self.assertFalse(abi.validate_baseline_config(path, None))
+            self.assertFalse(abi.validate_baseline_config(Path(tmp) / "missing", "5.15.227"))
+
     def test_no_tool(self):
         self.assertTrue(all(x["status"] != "available"
                             for x in abi.layouts(Path("/not-a-vmlinux"), None).values()))
