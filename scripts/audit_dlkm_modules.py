@@ -66,7 +66,10 @@ class Audit:
             "system_dlkm": out / "system_dlkm_staging/lib/modules",
             "vendor_dlkm": out / "vendor_dlkm_staging/lib/modules",
         }
+        # Keep a single canonical inventory for counts/CRCs. A separate
+        # filename index resolves staged modules renamed after compilation.
         self.modules = defaultdict(lambda: defaultdict(list))
+        self.module_filenames = defaultdict(lambda: defaultdict(list))
         self.builtins = set()
         self.symvers = defaultdict(set)
         self.symbol_providers = defaultdict(set)
@@ -109,7 +112,9 @@ class Audit:
                             self.warn(f"{part}/{p.name}: dependency metadata unavailable")
                     deps = tuple(name(d) for d in fields.get("depends", "").split(",") if d.strip())
                     digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                    self.modules[part][n].append(Mod(p, part, fields.get("vermagic", ""), deps, digest))
+                    mod = Mod(p, part, fields.get("vermagic", ""), deps, digest)
+                    self.modules[part][n].append(mod)
+                    self.module_filenames[part][name(p.name)].append(mod)
                 except (OSError, subprocess.CalledProcessError) as exc:
                     self.metadata_unavailable += 1
                     self.warn(f"Cannot inspect {part}/{p.name}: {exc}")
@@ -137,8 +142,21 @@ class Audit:
         if not self.symvers:
             self.warn("No Module.symvers found; symbol CRC audit unavailable")
 
-    def available(self, n, allowed):
-        return [m for part in allowed for m in self.modules[part].get(n, [])]
+    def available(self, n, allowed, prefer_filename=False):
+        # modules.load normally names the staged file; modinfo depends and
+        # Module.symvers usually name the internal module. For example,
+        # qcacld is compiled as kiwi_v2.ko and staged as qca_cld3_kiwi_v2.ko.
+        matches = []
+        seen = set()
+        for part in allowed:
+            internal = self.modules[part].get(n, [])
+            filenames = self.module_filenames[part].get(n, [])
+            candidates = filenames + internal if prefer_filename else internal + filenames
+            for mod in candidates:
+                if mod.path not in seen:
+                    seen.add(mod.path)
+                    matches.append(mod)
+        return matches
 
     def inspect_load(self, p, part, allowed):
         seen = set()
@@ -146,24 +164,27 @@ class Audit:
         # Report differing copies separately; a duplicate is not a proof of ABI failure.
         priority = [part, *[x for x in allowed if x != part]]
 
-        def visit(n, chain, active):
-            if n in active:
-                self.warn(f"{p.name} ({part}): dependency cycle {' -> '.join(chain + [n])}")
+        def visit(n, chain, active, prefer_filename=False):
+            if n in self.builtins:
                 return
-            if n in seen or n in self.builtins:
-                return
-            mods = self.available(n, priority)
+            mods = self.available(n, priority, prefer_filename=prefer_filename)
             if not mods:
                 self.warn(f"{p.name} ({part}): unavailable dependency {' -> '.join(chain + [n])}")
                 return
             m = mods[0]
-            seen.add(n)
+            # Count and detect cycles by file identity, not by alias spelling.
+            if m.path in active:
+                self.warn(f"{p.name} ({part}): dependency cycle {' -> '.join(chain + [n])}")
+                return
+            if m.path in seen:
+                return
+            seen.add(m.path)
             for dep in m.depends:
-                visit(dep, chain + [n], active | {n})
+                visit(dep, chain + [n], active | {m.path})
 
         roots = [name(l) for l in lines(p)]
         for n in roots:
-            visit(n, [], set())
+            visit(n, [], set(), prefer_filename=True)
         self.notes.append(f"{part}/{p.name}: {len(roots)} listed, {len(seen)} load/dependency modules")
 
     def audit_loads(self):

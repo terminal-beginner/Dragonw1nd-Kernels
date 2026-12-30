@@ -135,6 +135,41 @@ class TestAudit(unittest.TestCase):
             self.assertEqual(audit.metadata_unavailable, 1)
             self.assertEqual(audit.missing_vermagic, 1)
 
+    def test_renamed_wifi_module_resolves_by_file_and_internal_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out"
+            dist = pathlib.Path(tmp) / "dist"
+            dist.mkdir()
+            audit = audit_module.Audit(out, dist)
+            for root in audit.parts.values():
+                root.mkdir(parents=True)
+                (root / "modules.load").write_text("")
+            vendor = audit.parts["vendor_dlkm"]
+            (vendor / "qca_cld3_kiwi_v2.ko").write_bytes(b"renamed-wifi")
+            (vendor / "wifi_helper.ko").write_bytes(b"helper")
+            (vendor / "modules.load").write_text(
+                "qca_cld3_kiwi_v2.ko\nwifi_helper.ko\nmissing.ko\n")
+            (dist / "Module.symvers").write_text(
+                "0x00000001\twifi_symbol\tdrivers/wlan/kiwi_v2\tEXPORT_SYMBOL\n")
+
+            def kmod(*args):
+                n = pathlib.Path(args[-1]).stem
+                if args[0] == "modinfo":
+                    internal = "kiwi_v2" if n == "qca_cld3_kiwi_v2" else n
+                    deps = "kiwi_v2" if n == "wifi_helper" else ""
+                    return f"name={internal}\0depends={deps}\0vermagic=5.15 SMP modversions aarch64\0"
+                return "0x00000001\twifi_symbol\n" if n == "wifi_helper" else ""
+
+            with patch.object(audit_module, "command", kmod):
+                report = audit.run()
+            self.assertNotIn("unavailable dependency qca_cld3_kiwi_v2", report)
+            self.assertNotIn("unavailable dependency wifi_helper -> kiwi_v2", report)
+            self.assertNotIn("Known symbol provider unavailable", report)
+            self.assertIn("unavailable dependency missing", report)
+            self.assertIn("vendor_dlkm/modules.load: 3 listed, 2 load/dependency modules", report)
+            self.assertIn("2: 5.15 SMP modversions aarch64", report)
+            self.assertEqual(audit.crc_checked, 1)
+
     def test_normalize_module_names(self):
         self.assertEqual(audit_module.name("/vendor/lib/modules/nt36xxx-i2c.ko.xz"), "nt36xxx_i2c")
 

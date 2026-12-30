@@ -1640,7 +1640,13 @@ runs:
             cat "${missing_extra_modules_list}"
             exit 1
           fi
-          cat "${vendor_dlkm_modules_load_extra}" >> "${vendor_dlkm_modules_load}"
+          # Read each input as records, even if the base list has no final
+          # newline. Preserve the base list and append only new extra entries.
+          merged_modules_load="$(mktemp)"
+          awk 'FILENAME == ARGV[1] { seen[$0] = 1; print; next } !seen[$0]++' "${vendor_dlkm_modules_load}" \
+            "${vendor_dlkm_modules_load_extra}" > "${merged_modules_load}"
+          cat "${merged_modules_load}" > "${vendor_dlkm_modules_load}"
+          rm -f "${merged_modules_load}"
         fi
 
         # copy modules to DEPMOD_MODULES_ROOT
