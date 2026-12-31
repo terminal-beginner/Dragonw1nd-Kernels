@@ -178,6 +178,7 @@ def verify_files(before, out, mode):
 
 def setting_digest(args):
     fields = {"variant": args.variant, "flags": args.flags,
+              "afdo_sha256": args.afdo_sha256,
               "kcflags": os.environ.get("KCFLAGS", ""),
               "build_config": sha(args.build_config) if args.build_config.is_file() else None,
               "compiler": sha(Path(subprocess.check_output(["which", "clang"], text=True).strip()).resolve()),
@@ -197,11 +198,14 @@ def main():
     p.add_argument("--build-config", type=Path, required=True)
     p.add_argument("--variant", default="")
     p.add_argument("--flags", default="")
+    p.add_argument("--afdo-sha256", default="")
     p.add_argument("--mode", choices=("full", "modules", "selected", "dtb"), default="full")
     p.add_argument("--target", default="")
     p.add_argument("--selected-table", type=Path)
     args = p.parse_args()
     try:
+        if args.afdo_sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.afdo_sha256):
+            raise ValueError("Invalid AutoFDO profile SHA256")
         if args.command in ("capture", "verify"):
             current = {"schema": SCHEMA, "settings": setting_digest(args), "sources": sources(args.root, args.command == "capture" or args.mode == "selected")}
             if args.command == "capture":

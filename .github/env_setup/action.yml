@@ -448,7 +448,17 @@ runs:
       run: |
         set -euo pipefail
         old="cache-${CODENAME}-${OS_SHORT}-${CACHE_OPTIMIZE}-${CACHE_UNAME}-${KERNEL_VERSION}${CACHE_SUFFIX:-}"
-        variant=$(printf '%s\n' "$BUILD_CACHE_VARIANT" "$CLANG_VERSION" "$(sha256sum "$(command -v clang)" | cut -d' ' -f1)" | sha256sum | cut -c1-24)
+        cache_inputs=("$BUILD_CACHE_VARIANT" "$CLANG_VERSION" "$(sha256sum "$(command -v clang)" | cut -d' ' -f1)")
+        afdo_sha=""
+        if [[ -n "${BUILD_AFDO:-}" ]]; then
+          profile="${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/${BUILD_AFDO}"
+          [[ -s "$profile" && -f "$profile" ]] || { echo "::error::AutoFDO profile missing or empty: $profile"; exit 1; }
+          afdo_sha=$(sha256sum < "$profile" | cut -d' ' -f1)
+          cache_inputs+=("afdo-sha256=$afdo_sha")
+          echo "AutoFDO profile SHA256: $afdo_sha"
+        fi
+        echo "BUILD_AFDO_SHA256=$afdo_sha" >> "$GITHUB_ENV"
+        variant=$(printf '%s\n' "${cache_inputs[@]}" | sha256sum | cut -c1-24)
         prefix="cache-v2-${old#cache-}-${variant}-full-"
         echo "BUILD_CACHE_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "BUILD_CACHE_KEY=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"

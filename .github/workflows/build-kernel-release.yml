@@ -250,8 +250,8 @@ jobs:
           case "$BUILD_MODE" in
             full) ;;
             kernel|modules|selected|dtb)
-              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none && -z "$BUILD_AFDO" ]] || {
-                echo "::error::Partial builds require OP12R/OOS16_CUSTOM_227, release_type=none and no AFDO."
+              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none ]] || {
+                echo "::error::Partial builds require OP12R/OOS16_CUSTOM_227, release_type=none."
                 exit 1
               }
               if [[ "$BUILD_MODE" == selected ]]; then

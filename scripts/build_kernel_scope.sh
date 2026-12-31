@@ -124,19 +124,13 @@ function set_lto() {
   ( cd ${OUT} && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig ) 
 }
 
+# Preserve the existing GKI-only AutoFDO configuration/flag behavior.
+# Both the cache key and sealed state must describe this same profile content.
 function use_afdo_profile() {
-  local afdo_path
-  afdo_path="$(realpath -m "${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/${BUILD_INPUT_AFDO}")"
-  echo "Using AutoFDO profile from ${afdo_path}"
-
-  if [[ -f "${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/${BUILD_INPUT_AFDO}" ]]; then
-    ${KERNEL_DIR}/scripts/config --file "${OUT}/.config" --enable CONFIG_AUTOFDO_CLANG
-    ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig )
-    AFDO_FLAG="CLANG_AUTOFDO_PROFILE=${afdo_path}"
-  else
-    echo "WARNING: AutoFDO profile not found in the supplied path!" >&2
-    exit 1
-  fi
+  echo "Using AutoFDO profile from ${AFDO_PROFILE}"
+  ${KERNEL_DIR}/scripts/config --file "${OUT}/.config" --enable CONFIG_AUTOFDO_CLANG
+  ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" olddefconfig )
+  AFDO_FLAG="CLANG_AUTOFDO_PROFILE=${AFDO_PROFILE}"
 }
 
 # mlgo support ; note: dont set mlgo if KCFLAGS is already set to honor
@@ -209,13 +203,23 @@ if [[ "$BUILD_MODE" == selected ]]; then
     echo "::error::Selected module is not an existing vendor directory"; exit 1;
   }
 fi
+AFDO_PROFILE=""
+AFDO_PROFILE_SHA=""
+if [[ -n "${BUILD_INPUT_AFDO}" ]]; then
+  AFDO_PROFILE="$(realpath -e "${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/${BUILD_INPUT_AFDO}")"
+  [[ -s "$AFDO_PROFILE" && -f "$AFDO_PROFILE" ]] || { echo "::error::AutoFDO profile missing or empty"; exit 1; }
+  AFDO_PROFILE_SHA=$(sha256sum < "$AFDO_PROFILE" | cut -d' ' -f1)
+fi
+[[ "$AFDO_PROFILE_SHA" == "${BUILD_AFDO_SHA256:-}" ]] || {
+  echo "::error::AutoFDO profile differs from cache lookup; restart the build"; exit 1;
+}
 STATE_FLAGS=()
 for flag in "${MAKE_FLAGS[@]}"; do
   [[ "$flag" =~ ^-j[0-9]+$ ]] || STATE_FLAGS+=("$flag")
 done
 STATE_ARGS=(--root "$ROOT_DIR" --out "$OUT_DIR" --state "$STATE_FILE" --capture "$STATE_CAPTURE"
             --build-config "$BUILD_CONFIG" --variant "$BUILD_CACHE_VARIANT"
-            --flags "$(printf '%q ' "${STATE_FLAGS[@]}")")
+            --flags "$(printf '%q ' "${STATE_FLAGS[@]}")" --afdo-sha256 "$AFDO_PROFILE_SHA")
 if [[ "$BUILD_MODE" == full && "${CODENAME}" == aston && "${TREE}" == mixed && "${kernelversion:-}" == 5.15.227 ]]; then
   # Never retain an older seal when a new full build is in progress.
   rm -f "$STATE_CAPTURE"
@@ -224,11 +228,9 @@ if [[ "$BUILD_MODE" == full && "${CODENAME}" == aston && "${TREE}" == mixed && "
   rm -f "$OLD_STATE"
   if [[ -s "$STATE_FILE" ]]; then cp "$STATE_FILE" "$OLD_STATE"; fi
   rm -f "$STATE_FILE"
-  if [[ -z "${BUILD_AFDO:-}" ]]; then
-    if ! python3 "$STATE_TOOL" capture "${STATE_ARGS[@]}"; then
-      rm -f "$STATE_CAPTURE"
-      echo "::warning::Could not capture partial-build provenance; full build proceeds without reusable state"
-    fi
+  if ! python3 "$STATE_TOOL" capture "${STATE_ARGS[@]}"; then
+    rm -f "$STATE_CAPTURE"
+    echo "::warning::Could not capture partial-build provenance; full build proceeds without reusable state"
   fi
   if [[ -s "$STATE_CAPTURE" && -s "$OLD_STATE" && ! -e "${ROOT_DIR}/vendor" ]]; then
     if python3 "$STATE_TOOL" restore-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then

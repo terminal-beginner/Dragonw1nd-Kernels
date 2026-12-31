@@ -6,7 +6,11 @@ The default `full` mode retains the existing build, ABI inventory, DLKM audit
 For Aston / OOS16_CUSTOM_227 only, use `release_type: none` for partial modes.
 Partial artifacts are **compile-only**, never published to GitHub Releases or
 Telegram as flashable packages. `compile_dlkm` is only used by full builds.
-AFDO is supported only by the full build.
+AFDO paths are accepted in every mode. Full/kernel builds retain the existing
+GKI AutoFDO configuration; module/selected/DTB builds reuse a full GKI built
+with the exact same AFDO profile bytes. MSM/vendor compilation retains the
+existing full-build flags (no new profile applied to vendor modules).
+The profile SHA256 participates in cache selection and provenance checks.
 
 | Mode | Outputs / behavior |
 | --- | --- |

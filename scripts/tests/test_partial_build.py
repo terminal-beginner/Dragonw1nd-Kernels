@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).parents[1]
 def load(name):
@@ -13,6 +15,23 @@ def load(name):
 
 state = load("partial_build_state")
 audit = load("audit_partial_modules")
+
+
+class AutoFDOTests(unittest.TestCase):
+    def test_profile_bytes_are_part_of_provenance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            clang = root / "clang"
+            clang.write_bytes(b"compiler")
+            args = SimpleNamespace(variant="same-profile-path", flags="", build_config=root / "missing",
+                                   afdo_sha256="a" * 64)
+            with patch.dict(os.environ, {"GITHUB_WORKSPACE": ""}), patch.object(
+                state.subprocess, "check_output", side_effect=[str(clang), "clang 23"] * 3
+            ):
+                first = state.setting_digest(args)
+                self.assertEqual(first, state.setting_digest(args))
+                args.afdo_sha256 = "b" * 64
+                self.assertNotEqual(first, state.setting_digest(args))
 
 
 class ProvenanceTests(unittest.TestCase):
