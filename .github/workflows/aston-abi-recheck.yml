@@ -1,0 +1,97 @@
+name: Aston ABI Recheck (no kernel build)
+
+permissions:
+  contents: read
+  actions: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      aston_abi_candidate_run:
+        description: 'Candidate Aston 5.15.227 Actions run ID'
+        required: true
+        type: string
+        default: '52812449824'
+      aston_abi_baseline_run:
+        description: 'Baseline Aston 5.15.227 Actions run ID (blank uses verified baseline)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  abi-recheck:
+    name: Recheck existing Aston ABI (no kernel build)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BASELINE_RUN: ${{ inputs.aston_abi_baseline_run || '52788947497' }}
+      CANDIDATE_RUN: ${{ inputs.aston_abi_candidate_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and validate existing 5.15.227 artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASELINE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$BASELINE_RUN" != "$CANDIDATE_RUN" ]]
+          root="$RUNNER_TEMP/aston-abi"
+          mkdir -p "$root/baseline/debug" "$root/candidate/debug" "$root/report"
+          for name in baseline candidate; do
+            if [[ "$name" == baseline ]]; then run="$BASELINE_RUN"; else run="$CANDIDATE_RUN"; fi
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-debug_kit --dir "$root/$name/debug"
+            python3 scripts/audit_aston_abi.py --validate-baseline-config "$root/$name/debug/gki-kernel/.config" --kernel-version 5.15.227
+            cp "$root/$name/debug/aston-abi-report.json" "$root/report/$name-inventory.json"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-DIST_DIR --dir "$root/$name/dist"
+            test -s "$root/$name/dist/vmlinux"
+          done
+          printf 'baseline=%s\ncandidate=%s\n' "$BASELINE_RUN" "$CANDIDATE_RUN" > "$root/report/runs.txt"
+      - name: Compare DWARF and, on tool failure, BTF
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/aston-abi"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools
+          abidiff --version > "$root/report/abidiff-version.txt"
+          bash scripts/compare_aston_full_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report"
+          for f in "$root/report/"*.status; do
+            echo "$(basename "$f"): $(cat "$f")" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Independent AOSP STG fallback and require a valid ABI result
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/aston-abi"
+          dwarf="$root/report/aston-full-abi.status"
+          btf="$root/report/aston-full-abi-btf.status"
+          if grep -q '^PASS:' "$dwarf"; then
+            echo "DWARF comparison passed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if grep -q '^DIFFERENCES:' "$dwarf"; then
+            echo "DWARF ABI differences require review." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # A second implementation, not another libabigail reader.
+          rc=0
+          bash scripts/compare_aston_stg_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report" || rc=$?
+          cat "$root/report/aston-full-abi-stg.status" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$btf" ]] && grep -q '^DIFFERENCES:' "$btf"; then
+            echo "BTF ABI differences require review even if STG passes." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ "$rc" != 0 ]] || ! grep -q '^PASS:' "$root/report/aston-full-abi-stg.status"; then
+            echo "Full exported GKI ABI comparison not verified; review the artifacts." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Upload ABI recheck reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aston-abi-recheck
+          path: ${{ runner.temp }}/aston-abi/report/
+          if-no-files-found: warn
+
