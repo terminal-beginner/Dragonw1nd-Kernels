@@ -198,6 +198,33 @@ jobs:
           for f in "$root/report/"*.status; do
             echo "$(basename "$f"): $(cat "$f")" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+      - name: Independent AOSP STG fallback and require a valid ABI result
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/aston-abi"
+          dwarf="$root/report/aston-full-abi.status"
+          btf="$root/report/aston-full-abi-btf.status"
+          if grep -q '^PASS:' "$dwarf"; then
+            echo "DWARF comparison passed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if grep -q '^DIFFERENCES:' "$dwarf"; then
+            echo "DWARF ABI differences require review." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # A second implementation, not another libabigail reader.
+          rc=0
+          bash scripts/compare_aston_stg_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report" || rc=$?
+          cat "$root/report/aston-full-abi-stg.status" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$btf" ]] && grep -q '^DIFFERENCES:' "$btf"; then
+            echo "BTF ABI differences require review even if STG passes." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [[ "$rc" != 0 ]] || ! grep -q '^PASS:' "$root/report/aston-full-abi-stg.status"; then
+            echo "Full exported GKI ABI comparison not verified; review the artifacts." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Upload ABI recheck reports
         if: always()
         uses: actions/upload-artifact@v4
