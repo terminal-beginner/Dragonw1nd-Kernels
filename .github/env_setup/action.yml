@@ -342,17 +342,25 @@ runs:
 
     - name: Checkout custom branch or commit hash for sources
       shell: bash
+      env:
+        COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
       run: |
         set -euo pipefail
 
         cd "${ROOT_DIR}/common"
-        if [[ -z "${{ inputs.common_branch_or_commit }}" ]]; then
+        if [[ -z "$COMMON_OVERRIDE" ]]; then
           echo "Custom branch or commit not specified, proceeding on current HEAD of common kernel "
           echo "Current HEAD for COMMON kernel repo is at:"
           git show HEAD --no-patch
+        elif [[ "$COMMON_OVERRIDE" == Fresh16-5.15.227-power-backports-test ]]; then
+          # repo sync may have fetched only the manifest branch; fetch the test ref explicitly.
+          git fetch --no-tags --depth=1 https://github.com/terminal-beginner/android_kernel_common_oneplus_sm8550.git "refs/heads/$COMMON_OVERRIDE"
+          git checkout --detach FETCH_HEAD
+          echo "Power backport test source at:"
+          git show HEAD --no-patch
         else
           git fetch --all --depth=1
-          git checkout "${{ inputs.common_branch_or_commit }}"
+          git checkout "$COMMON_OVERRIDE" --
           echo "Current HEAD for COMMON kernel repo is at:"
           git show HEAD --no-patch
         fi
