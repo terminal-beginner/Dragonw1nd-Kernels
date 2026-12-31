@@ -21,27 +21,43 @@ The profile SHA256 participates in cache selection and provenance checks.
 | dtb | Reuse matching GKI; compile MSM DTBs and vendor overlays, DTB archive |
 
 Run one successful **full** build on the same branch and matching build
-settings first to populate a new immutable full-build cache. The build log
-must not warn that reusable provenance could not be captured or sealed.
+settings first to populate the new v3 incremental cache. The build log must
+not warn that reusable provenance could not be captured or sealed.
 A cache miss or mismatch fails closed for modules/selected/DTB modes. A
 selected path must match an existing external build-list entry, for example
-`vendor/qcom/opensource/bt-kernel` (not an arbitrary shell command). Shared
-source changes or export changes require a wider modules/full build.
+`vendor/qcom/opensource/bt-kernel` (not an arbitrary shell command).
 
-The state records actual source contents (not just mtimes), compiler and
-build settings, generated headers, configuration, kernel binaries and symbol
-tables. The selected mode checks nonselected vendor source and existing
-external symbol tables; its exports must remain unchanged. Partial results
-never overwrite a full-build cache. A full build writes a new cache key
-only after its existing audits and artifact creation finish. GitHub manages
-cache eviction; there is no preemptive deletion of the previous cache.
+Full and modules-only builds reuse matching generated external objects and
+Kbuild command files from the latest successful compatible sealed state.
+Existing C/assembly/DT source content edits retain eligible objects; Kbuild
+uses file and command dependencies to compile changed and affected targets.
+Unchanged source/config/generated inputs allow skipping external compile
+targets with attested .ko output, while still running the normal install
+targets. Full builds invoke normal in-tree Kbuild targets, as before.
 
-Aston's external objects generated at `kernel_platform/vendor` (outside
-`out`) are snapshotted under the full cache. A subsequent full build only
-restores those objects when actual source/settings and cached kernel inputs
-match, and rechecks dependency inputs before ordered external compilation.
-Selected builds restore the matching dependency state and force the selected
-objects to compile. Modules-only always rebuilds the ordered external set.
+A source path addition/removal, header/build-script/symlink change,
+incompatible build settings, or changed kernel dependency inputs falls back
+to an ordered clean external build. A changed external export signature or
+failed incremental pass triggers one clean ordered external retry, with
+fresh staging; real errors after that fail the build. No unsafe parallelism
+or speculative dependency skipping is introduced. In-tree Kbuild may
+rebuild dependent files or relink where required. Custom vendor Makefiles
+can also invoke extra work, so exactly one compiler call is not promised.
+
+The state records actual sources, settings, generated headers, config,
+kernel binaries, external symbol tables, and generated object/module/command
+hashes. The selected mode retains strict outside-target and export checks.
+Aston external objects generated in `kernel_platform/vendor` (outside
+`out`) are snapshotted under the cache. Logs report unchanged versus
+rebuilt/new external object counts. Successful full builds and modules-only
+builds that pass the strict CRC/vermagic audit can write a new immutable v3
+cache; selected, kernel and DTB builds do not publish caches. A modules-only
+cache is not a full release or partition certification. If source inputs changed
+during modules-only compilation, unbuilt DTB products are invalidated before
+sealing so a later full build cannot reuse stale overlays. Full packaging
+and audits run anew on each full build. Legacy/v2 caches can seed full/kernel
+builds during migration, never partial builds. GitHub manages eviction and
+there is no preemptive deletion of older remote caches.
 
 Ccache remains capped at 5 GB, with compression enabled and per-run
 statistics printed to the log. Previous full caches remain intact; a

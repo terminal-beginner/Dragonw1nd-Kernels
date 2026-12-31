@@ -459,9 +459,14 @@ runs:
         fi
         echo "BUILD_AFDO_SHA256=$afdo_sha" >> "$GITHUB_ENV"
         variant=$(printf '%s\n' "${cache_inputs[@]}" | sha256sum | cut -c1-24)
-        prefix="cache-v2-${old#cache-}-${variant}-full-"
+        prefix="cache-v3-${old#cache-}-${variant}-state-"
         echo "BUILD_CACHE_PREFIX=$prefix" >> "$GITHUB_ENV"
-        echo "BUILD_CACHE_KEY=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+        echo "BUILD_CACHE_KEY=${prefix}${BUILD_MODE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+        if [[ "$BUILD_MODE" =~ ^(full|kernel)$ ]]; then
+          echo "BUILD_CACHE_V2=cache-v2-${old#cache-}-${variant}-full-" >> "$GITHUB_ENV"
+        else
+          echo "BUILD_CACHE_V2=" >> "$GITHUB_ENV"
+        fi
         # The old key is only a migration fallback for default full/kernel runs.
         # Modules/DTB reuse requires a newly sealed full-build cache.
         if [[ "${LEGACY_CACHE_COMPATIBLE:-false}" == true && "$BUILD_MODE" =~ ^(full|kernel)$ ]]; then
@@ -477,6 +482,7 @@ runs:
         key: ${{ env.BUILD_CACHE_KEY }}
         restore-keys: |
           ${{ env.BUILD_CACHE_PREFIX }}
+          ${{ env.BUILD_CACHE_V2 }}
           ${{ env.BUILD_CACHE_LEGACY }}
 
     - name: Fast build mtime hack

@@ -1490,8 +1490,8 @@ runs:
           echo "> $(ccache -s -v)"
         } >> "${GITHUB_STEP_SUMMARY}"
 
-    - name: Save successful full build cache
-      if: ${{ env.BUILD_MODE == 'full' }}
+    - name: Save successful incremental build cache
+      if: ${{ success() && (env.BUILD_INCREMENTAL_CACHE_READY == 'true' || (env.BUILD_MODE == 'full' && (env.CODENAME != 'aston' || env.kernelversion != '5.15.227'))) }}
       uses: actions/cache/save@v5
       with:
         path: ${{ env.OUT_DIR }}

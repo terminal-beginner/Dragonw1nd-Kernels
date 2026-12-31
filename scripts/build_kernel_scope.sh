@@ -220,34 +220,51 @@ done
 STATE_ARGS=(--root "$ROOT_DIR" --out "$OUT_DIR" --state "$STATE_FILE" --capture "$STATE_CAPTURE"
             --build-config "$BUILD_CONFIG" --variant "$BUILD_CACHE_VARIANT"
             --flags "$(printf '%q ' "${STATE_FLAGS[@]}")" --afdo-sha256 "$AFDO_PROFILE_SHA")
-if [[ "$BUILD_MODE" == full && "${CODENAME}" == aston && "${TREE}" == mixed && "${kernelversion:-}" == 5.15.227 ]]; then
-  # Never retain an older seal when a new full build is in progress.
+RESTORED_EXTERNAL=false
+SKIP_EXTERNAL_COMPILE=false
+OBJECT_STATS="${RUNNER_TEMP}/aston-external-objects-${GITHUB_RUN_ID}.json"
+rm -f "$OBJECT_STATS"
+if [[ "$BUILD_MODE" =~ ^(full|modules)$ && "${CODENAME}" == aston && "${TREE}" == mixed && "${kernelversion:-}" == 5.15.227 ]]; then
+  # The external cache destination must be generated output, not an existing
+  # source tree. A nonempty destination at entry is not ours to clean.
+  if [[ -L "${ROOT_DIR}/vendor" || ( -e "${ROOT_DIR}/vendor" && ! -d "${ROOT_DIR}/vendor" ) ]]; then
+    echo "::error::Unsafe external output destination"; exit 1
+  fi
+  if [[ -d "${ROOT_DIR}/vendor" && -n "$(find "${ROOT_DIR}/vendor" -mindepth 1 -print -quit)" ]]; then
+    echo "::error::External output destination already contains files; refusing to overwrite"; exit 1
+  fi
   rm -f "$STATE_CAPTURE"
-  RESTORED_EXTERNAL=false
   OLD_STATE="${RUNNER_TEMP}/aston-old-state-${GITHUB_RUN_ID}.json"
   rm -f "$OLD_STATE"
   if [[ -s "$STATE_FILE" ]]; then cp "$STATE_FILE" "$OLD_STATE"; fi
-  rm -f "$STATE_FILE"
+  if [[ "$BUILD_MODE" == modules ]]; then
+    python3 "$STATE_TOOL" verify "${STATE_ARGS[@]}" --mode modules
+    echo "Reusing full-compatible run $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$STATE_FILE")" | tee -a "$PARTIAL_DIR/BUILD_SCOPE.txt"
+  else
+    # Never retain an older seal when a new full build is in progress.
+    rm -f "$STATE_FILE"
+  fi
   if ! python3 "$STATE_TOOL" capture "${STATE_ARGS[@]}"; then
     rm -f "$STATE_CAPTURE"
-    echo "::warning::Could not capture partial-build provenance; full build proceeds without reusable state"
+    echo "::warning::Could not capture incremental provenance; external build will run clean"
   fi
-  if [[ -s "$STATE_CAPTURE" && -s "$OLD_STATE" && ! -e "${ROOT_DIR}/vendor" ]]; then
-    if python3 "$STATE_TOOL" restore-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+  if [[ -s "$STATE_CAPTURE" && -s "$OLD_STATE" ]]; then
+    if python3 "$STATE_TOOL" restore-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE" --object-stats "$OBJECT_STATS"; then
       RESTORED_EXTERNAL=true
-      echo "Matching external module object cache restored"
+      echo "Matching external object cache restored; Kbuild will process changed dependencies"
     else
-      # The directory was absent before this restore attempt.
-      rm -rf -- "${ROOT_DIR}/vendor"
-      echo "External modules will be compiled with the existing ordered build"
+      python3 "$STATE_TOOL" discard-external "${STATE_ARGS[@]}"
+      echo "External modules will be compiled clean in existing dependency order"
     fi
+  else
+    python3 "$STATE_TOOL" discard-external "${STATE_ARGS[@]}"
   fi
-  # The previous remote cache remains intact; don't scan or archive a
-  # redundant local snapshot during this new full build.
+  # Avoid a duplicate local snapshot during compilation. A new seal is
+  # published only after the current build/audit has succeeded.
   rm -rf -- "${OUT_DIR}/aston-external-cache"
-elif [[ "$BUILD_MODE" =~ ^(modules|selected|dtb)$ ]]; then
+elif [[ "$BUILD_MODE" =~ ^(selected|dtb)$ ]]; then
   python3 "$STATE_TOOL" verify "${STATE_ARGS[@]}" --mode "$BUILD_MODE" --target "$SELECTED_PATH"
-  echo "Reusing full run $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$STATE_FILE")" | tee -a "$PARTIAL_DIR/BUILD_SCOPE.txt"
+  echo "Reusing full-compatible run $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$STATE_FILE")" | tee -a "$PARTIAL_DIR/BUILD_SCOPE.txt"
 fi
 
 MAKE_GOALS="Image Image.gz Image.lz4 modules"
@@ -310,7 +327,7 @@ fi
 # The same feature flags are applied to GKI and mixed MSM configs.
 configure_aston_options
 
-if [[ "$BUILD_MODE" == full && -s "$STATE_CAPTURE" ]]; then
+if [[ "$BUILD_MODE" =~ ^(full|modules)$ && -s "$STATE_CAPTURE" ]]; then
   if ! python3 "$STATE_TOOL" record-gki-config "${STATE_ARGS[@]}"; then
     rm -f "$STATE_CAPTURE"
     echo "::warning::Could not record configured GKI source; no reusable partial state"
@@ -375,6 +392,7 @@ MAKE_GOALS="modules_install"
 MODULES_STAGING_DIR="${OUT_DIR}/gki-kernel/modules_staging"
 
 if [[ "$BUILD_MODE" == full ]]; then
+  rm -rf -- "$MODULES_STAGING_DIR"
   echo " Installing kernel modules to staging directory"
   set -x
   ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
@@ -499,7 +517,7 @@ else
 
   configure_aston_options
 
-  if [[ "$BUILD_MODE" == full && -s "$STATE_CAPTURE" ]]; then
+  if [[ "$BUILD_MODE" =~ ^(full|modules)$ && -s "$STATE_CAPTURE" ]]; then
     if ! python3 "$STATE_TOOL" record-msm-config "${STATE_ARGS[@]}"; then
       rm -f "$STATE_CAPTURE"
       echo "::warning::Could not record configured MSM source; no reusable partial state"
@@ -522,6 +540,7 @@ else
     MODULES_STAGING_DIR=$(mktemp -d "${RUNNER_TEMP}/aston-modules.XXXXXX")
   fi
   if [[ "$BUILD_MODE" =~ ^(full|modules)$ ]]; then
+    if [[ "$BUILD_MODE" == full ]]; then rm -rf -- "$MODULES_STAGING_DIR"; fi
     echo " Installing kernel modules to staging directory"
     set -x
     ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
@@ -535,6 +554,7 @@ else
     INSTALL_DTBS_PATH=$(mktemp -d "${RUNNER_TEMP}/aston-dtbs.XXXXXX")
   fi
   if [[ "$BUILD_MODE" =~ ^(full|dtb)$ ]]; then
+    if [[ "$BUILD_MODE" == full ]]; then rm -rf -- "$INSTALL_DTBS_PATH"; fi
     echo " Installing dtbs to staging directory (serial to avoid install -D race)"
     set -x
     ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" -j1 O="${OUT}" INSTALL_DTBS_PATH="${INSTALL_DTBS_PATH}" DTB_TYPES="${DTB_TYPES}" ${MAKE_GOALS} )
@@ -551,24 +571,25 @@ MODULES_ARCHIVE=modules.tar.gz
 export BOARD_PLATFORM="${SOC}"
 export TARGET_BOARD_PLATFORM="${SOC}"
 
+MSM_INSTALL_FLAGS=("${MAKE_FLAGS[@]}")
 MAKE_FLAGS+=(
   KERNEL_SRC="${ROOT_DIR}/${KERNEL_DIR}"
 )
 
 SELECTED_BUILT=0
-if [[ "$BUILD_MODE" == full && "${RESTORED_EXTERNAL:-false}" == true ]]; then
-  if ! python3 "$STATE_TOOL" check-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
-    rm -rf -- "${ROOT_DIR}/vendor"
-    echo "Rebuilding external modules due to changed dependency inputs"
+if [[ "$BUILD_MODE" =~ ^(full|modules)$ && "$RESTORED_EXTERNAL" == true ]]; then
+  if [[ ! -s "$STATE_CAPTURE" ]] || ! python3 "$STATE_TOOL" check-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+    python3 "$STATE_TOOL" discard-external "${STATE_ARGS[@]}"
+    RESTORED_EXTERNAL=false
+    echo "Rebuilding external modules: kernel/interface dependency inputs changed"
+  elif python3 "$STATE_TOOL" check-unchanged-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+    SKIP_EXTERNAL_COMPILE=true
+    echo "All source/config/generated inputs unchanged: reuse attested external modules without compile targets"
   fi
 fi
-if [[ "$BUILD_MODE" == modules ]]; then
-  python3 "$STATE_TOOL" clear-external-symvers "${STATE_ARGS[@]}"
-fi
+EXT_OPLUS=()
 if [[ "$BUILD_MODE" != dtb && -f "${ROOT_DIR}/oplus/config/modules.ext.${KERNEL_VERSION}.oplus" ]]; then
   export OPLUS_ARCH_EXTENDS=y
-
-  # OPLUS ext modules list
   EXT_OPLUS=($(cat "${ROOT_DIR}/oplus/config/modules.ext.${KERNEL_VERSION}.oplus"))
   if [[ "${SOC_VENDOR:-qcom}" == "qcom" ]]; then
     OPLUS_FLAGS+=(
@@ -576,34 +597,7 @@ if [[ "$BUILD_MODE" != dtb && -f "${ROOT_DIR}/oplus/config/modules.ext.${KERNEL_
       OPLUS_VND_BUILD_PLATFORM="${SOC}"
     )
   fi
-
-  echo " Compiling vendor modules (oplus)"
-  for EXT_MOD in "${EXT_OPLUS[@]}"; do
-    if [[ "$BUILD_MODE" == selected && "${EXT_MOD#../vendor/}" != "$SELECTED_PATH" ]]; then
-      continue
-    fi
-    if [[ ! -d "${ROOT_DIR}/${EXT_MOD}" ]]; then
-      echo "WARNING: The following module path does not exist : ${EXT_MOD}" >&2
-      continue
-    fi
-    set -x
-    #  The path that we pass in via the variable M needs to be a relative path relative to the kernel source directory
-    EXT_MOD_REL=$(realpath -s --relative-to="${KERNEL_DIR}" "${ROOT_DIR}/${EXT_MOD}")
-
-    # The object files will be stored here
-    mkdir -p ${OUT}/${EXT_MOD_REL}
-    if [[ "$BUILD_MODE" == selected ]]; then
-      python3 "$STATE_TOOL" check-selected-table "${STATE_ARGS[@]}" --selected-table "${OUT}/${EXT_MOD_REL}/Module.symvers"
-    fi
-
-    make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} "${OPLUS_FLAGS[@]}"
-    make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} "${OPLUS_FLAGS[@]}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH=${MODULES_STAGING_DIR} INSTALL_MOD_DIR="extra/${EXT_MOD}" modules_install
-    if [[ "$BUILD_MODE" == selected ]]; then SELECTED_BUILT=$((SELECTED_BUILT + 1)); fi
-    set +x
-  done
-  _line
 fi
-
 
 if [[ ! -v EXT_MODULES && "${SOC_VENDOR:-qcom}" == "qcom" ]]; then
   EXT_MODULES+=(
@@ -640,9 +634,15 @@ fi
 
 echo "EXT_MODULES=${EXT_OPLUS[*]} ${EXT_MODULES[*]}" >> "${GITHUB_ENV}"
 
-echo "Compiling vendor modules (qcom)"
-
-for EXT_MOD in "${EXT_MODULES[@]}"; do
+# Keep the original Oplus -> QCOM ordering and make/install flags.
+# Explicit error returns are required because the first pass can be retried.
+build_external_group() {
+  local group="$1" EXT_MOD EXT_MOD_REL
+  shift
+  local -a extra_flags=()
+  if [[ "$group" == oplus ]]; then extra_flags=("${OPLUS_FLAGS[@]}"); fi
+  echo "Compiling vendor modules ($group, Kbuild incremental)"
+  for EXT_MOD in "$@"; do
     [[ "$BUILD_MODE" != dtb ]] || break
     if [[ "$BUILD_MODE" == selected && "${EXT_MOD#../vendor/}" != "$SELECTED_PATH" ]]; then
       continue
@@ -651,23 +651,58 @@ for EXT_MOD in "${EXT_MODULES[@]}"; do
       echo "WARNING: The following module path does not exist : ${EXT_MOD}" >&2
       continue
     fi
-    set -x
-
-    #  The path that we pass in via the variable M needs to be a relative path relative to the kernel source directory
-    EXT_MOD_REL=$(realpath -s --relative-to="${KERNEL_DIR}" "${ROOT_DIR}/${EXT_MOD}")
-
-    # The object files will be stored here
-    mkdir -p ${OUT}/${EXT_MOD_REL}
+    EXT_MOD_REL=$(realpath -s --relative-to="${KERNEL_DIR}" "${ROOT_DIR}/${EXT_MOD}") || return 1
+    mkdir -p "${OUT}/${EXT_MOD_REL}" || return 1
     if [[ "$BUILD_MODE" == selected ]]; then
-      python3 "$STATE_TOOL" check-selected-table "${STATE_ARGS[@]}" --selected-table "${OUT}/${EXT_MOD_REL}/Module.symvers"
+      python3 "$STATE_TOOL" check-selected-table "${STATE_ARGS[@]}" --selected-table "${OUT}/${EXT_MOD_REL}/Module.symvers" || return 1
     fi
-
-    make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT}
-    make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" INSTALL_MOD_DIR="extra/${EXT_MOD}" modules_install
-    if [[ "$BUILD_MODE" == selected ]]; then SELECTED_BUILT=$((SELECTED_BUILT + 1)); fi
+    set -x
+    if [[ "$SKIP_EXTERNAL_COMPILE" == true && -n "$(find "${OUT}/${EXT_MOD_REL}" -type f -name '*.ko' -print -quit)" ]]; then
+      echo "Reusing unchanged external modules: $EXT_MOD"
+    else
+      make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O="${OUT}" "${extra_flags[@]}" || { set +x; return 1; }
+    fi
+    local -a install_flags=()
+    if [[ "$group" == oplus ]]; then install_flags+=(INSTALL_MOD_DIR="extra/${EXT_MOD}"); fi
+    make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O="${OUT}" "${extra_flags[@]}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" "${install_flags[@]}" modules_install || { set +x; return 1; }
     set +x
-done
-_line
+    if [[ "$BUILD_MODE" == selected ]]; then SELECTED_BUILT=$((SELECTED_BUILT + 1)); fi
+  done
+  _line
+}
+
+build_external_ordered() {
+  build_external_group oplus "${EXT_OPLUS[@]}" || return 1
+  build_external_group qcom "${EXT_MODULES[@]}" || return 1
+}
+
+if [[ "$BUILD_MODE" != dtb ]]; then
+  incremental_ok=true
+  if ! build_external_ordered; then
+    incremental_ok=false
+  elif [[ "$RESTORED_EXTERNAL" == true ]] && ! python3 "$STATE_TOOL" check-incremental-exports "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+    incremental_ok=false
+  fi
+  if [[ "$incremental_ok" == false ]]; then
+    if [[ "$RESTORED_EXTERNAL" != true ]]; then
+      echo "::error::Ordered external module build failed"
+      exit 1
+    fi
+    echo "::warning::Incremental external pass could not be accepted; retrying once clean in original dependency order"
+    python3 "$STATE_TOOL" discard-external "${STATE_ARGS[@]}"
+    RESTORED_EXTERNAL=false
+    SKIP_EXTERNAL_COMPILE=false
+    # Remove any first-pass external staging output, then recreate only the
+    # current MSM module staging before running the clean ordered pass.
+    rm -rf -- "$MODULES_STAGING_DIR"
+    mkdir -p "$MODULES_STAGING_DIR"
+    ( cd "$OUT" && make "${MSM_INSTALL_FLAGS[@]}" O="$OUT" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="$MODULES_STAGING_DIR" modules_install )
+    build_external_ordered
+  fi
+fi
+if [[ "$BUILD_MODE" =~ ^(full|modules)$ && "${CODENAME}" == aston && "${TREE}" == mixed ]]; then
+  python3 "$STATE_TOOL" external-stats "${STATE_ARGS[@]}" --object-stats "$OBJECT_STATS"
+fi
 
 if [[ "$BUILD_MODE" == selected ]]; then
   [[ "$SELECTED_BUILT" == 1 ]] || { echo "::error::Selected path not uniquely present in existing external module build list"; exit 1; }
@@ -681,6 +716,15 @@ if [[ "$BUILD_MODE" =~ ^(modules|selected)$ ]]; then
   # Preserve relative paths and duplicate filenames; no partition or release packaging.
   ( cd "$MODULES_STAGING_DIR" && find . -type f -name '*.ko' -print0 | tar --null -czf "$PARTIAL_DIR/modules.tar.gz" -T - )
   cp "${OUT}/.config" "$PARTIAL_DIR/msm.config"
+  if [[ "$BUILD_MODE" == modules && -s "$STATE_CAPTURE" ]]; then
+    if python3 "$STATE_TOOL" seal "${STATE_ARGS[@]}" --mode modules; then
+      echo "BUILD_INCREMENTAL_CACHE_READY=true" >> "$GITHUB_ENV"
+      echo "Sealed audited modules-only incremental state"
+    else
+      rm -f "$STATE_FILE"
+      echo "::warning::Modules build succeeded without reusable incremental state"
+    fi
+  fi
   echo "duration=${SECONDS}" >> "$GITHUB_OUTPUT"
   exit 0
 fi
@@ -771,7 +815,10 @@ _line
 # debug kit end
 
 if [[ -s "$STATE_CAPTURE" && "$BUILD_MODE" == full ]]; then
-  if ! python3 "$STATE_TOOL" seal "${STATE_ARGS[@]}"; then
+  if python3 "$STATE_TOOL" seal "${STATE_ARGS[@]}"; then
+    echo "BUILD_INCREMENTAL_CACHE_READY=true" >> "$GITHUB_ENV"
+    echo "Sealed full incremental build state"
+  else
     rm -f "$STATE_FILE"
     echo "::warning::Full build succeeded without reusable partial-build state"
   fi
