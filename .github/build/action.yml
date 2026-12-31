@@ -403,7 +403,7 @@ runs:
         function configure_aston_options() {
           local mode="${ASTON_MEMORY_EXPERIMENTS:-off}"
           if [[ "${CODENAME}" != "aston" || "${kernelversion:-}" != "5.15.227" ]]; then
-            [[ "$mode" == "off" ]] || { echo "::error::Aston experimental profile requires 5.15.227"; return 1; }
+            [[ "$mode" == "off" ]] || { echo "::error::Aston memory profile requires 5.15.227"; return 1; }
             return 0
           fi
 
@@ -496,8 +496,8 @@ runs:
         set +x
         _line
 
-        # Validate experimental code with the real ARM64 toolchain in a distinct
-        # output directory, without enabling either option in the shipped Image.
+        # The validated both profile is compiled into the shipped kernel.
+        # For internally selected partial/off profiles, check both in a separate output tree.
         if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
           mkdir -p "${DIST_DIR}/debug"
           printf '%s\n' "${ASTON_MEMORY_EXPERIMENTS:-off}" > "${DIST_DIR}/debug/aston-memory-profile.txt"
@@ -897,7 +897,9 @@ runs:
         if [[ "${{ inputs.use_susfs }}" == "true" ]]; then
           ZIP_NAME+="_SuSFS_${SUSVER}"
         fi
-        if [[ "${ASTON_MEMORY_EXPERIMENTS:-off}" != "off" ]]; then
+        # The validated both profile is the normal Aston 5.15.227 build.
+        # Keep distinct filenames only for internally selected partial test profiles.
+        if [[ "${ASTON_MEMORY_EXPERIMENTS:-off}" != "off" && "${ASTON_MEMORY_EXPERIMENTS:-off}" != "both" ]]; then
           ZIP_NAME+="_EXPERIMENTAL_${ASTON_MEMORY_EXPERIMENTS}"
         fi
         ZIP_NAME+=".zip"
@@ -2006,18 +2008,30 @@ runs:
               sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools ||
               echo "::warning::libabigail tools not available"
           fi
-          if command -v abidiff >/dev/null 2>&1 &&
-             gh run download "$baseline_run" --repo "${GITHUB_REPOSITORY}" \
+          if gh run download "$baseline_run" --repo "${GITHUB_REPOSITORY}" \
                --name "${CODENAME}-${OS_SHORT}-DIST_DIR" --dir "$baseline_dir/dist"; then
             bash "${GITHUB_WORKSPACE}/scripts/compare_aston_full_abi.sh" \
               "$baseline_dir/dist/vmlinux" "${OUT_DIR}/gki-kernel/vmlinux" "${DIST_DIR}/debug"
+            if grep -Eq '^(ERROR|UNAVAILABLE):' "${DIST_DIR}/debug/aston-full-abi.status"; then
+              # Keep libabigail errors visible; obtain an independent exported KMI result.
+              if ! bash "${GITHUB_WORKSPACE}/scripts/compare_aston_stg_abi.sh" \
+                "$baseline_dir/dist/vmlinux" "${OUT_DIR}/gki-kernel/vmlinux" "${DIST_DIR}/debug"; then
+                echo "::warning::STG comparison did not confirm ABI equivalence; review debug artifacts"
+              fi
+            fi
           else
-            echo "UNAVAILABLE: baseline vmlinux or abidiff missing" > "${DIST_DIR}/debug/aston-full-abi.status"
+            echo "UNAVAILABLE: baseline vmlinux missing" > "${DIST_DIR}/debug/aston-full-abi.status"
           fi
         else
           echo "UNAVAILABLE: no verified baseline" > "${DIST_DIR}/debug/aston-full-abi.status"
         fi
-        cat "${DIST_DIR}/debug/aston-full-abi.status"
+        for status in "${DIST_DIR}/debug"/aston-full-abi*.status; do
+          printf "%s: " "$(basename "$status")"
+          cat "$status"
+          if grep -q '^DIFFERENCES:' "$status"; then
+            echo "::warning::ABI differences reported; inspect the build debug artifact before flashing"
+          fi
+        done
 
     - name: Hash distribution artifacts
       id: hash
@@ -2070,10 +2084,12 @@ runs:
           fi
 
           echo "- Optimization: ${{ inputs.optimize_level }}"
-          echo "- Aston memory experiments: ${ASTON_MEMORY_EXPERIMENTS:-off}"
+          echo "- Aston memory profile: ${ASTON_MEMORY_EXPERIMENTS:-off}"
           if [[ -f "${DIST_DIR}/debug/aston-full-abi.status" ]]; then
-            printf '%s' "- GKI DWARF ABI comparison: "
-            cat "${DIST_DIR}/debug/aston-full-abi.status"
+            for status in "${DIST_DIR}/debug"/aston-full-abi*.status; do
+              printf -- "- %s: " "$(basename "$status")"
+              cat "$status"
+            done
           fi
           echo ""
           echo "> [!IMPORTANT]"
