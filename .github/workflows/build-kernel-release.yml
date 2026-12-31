@@ -52,6 +52,14 @@ on:
           - HOS
           - CUSTOM
         default: OOS16_CUSTOM_227
+      common_source_profile:
+        description: 'COMMON kernel source (power test: OP12R/OOS16_CUSTOM_227 only)'
+        required: true
+        type: choice
+        options:
+          - manifest
+          - Fresh16-5.15.227-power-backports-test
+        default: manifest
       use_opt_patches:
         description: 'Do you want to add optimization patches in kernel?'
         required: true
@@ -227,8 +235,8 @@ jobs:
       BUILD_MODE: ${{ inputs.build_mode || 'full' }}
       SELECTED_MODULE: ${{ inputs.selected_module }}
       BUILD_AFDO: ${{ inputs.afdo }}
-      BUILD_CACHE_VARIANT: ${{ format('{0}|{1}|{2}|{3}|{4}|{5}|{6}', inputs.manifest, inputs.clang_version, inputs.optimize_level, inputs.lto, inputs.mlgo, inputs.afdo, inputs.kernel_uname) }}
-      LEGACY_CACHE_COMPATIBLE: ${{ inputs.clang_version == 'default' && inputs.lto == 'thin' && !inputs.mlgo && inputs.afdo == '' }}
+      BUILD_CACHE_VARIANT: ${{ format('{0}|{1}|{2}|{3}|{4}|{5}|{6}{7}', inputs.manifest, inputs.clang_version, inputs.optimize_level, inputs.lto, inputs.mlgo, inputs.afdo, inputs.kernel_uname, inputs.common_source_profile == 'Fresh16-5.15.227-power-backports-test' && '|power-backports-test' || '') }}
+      LEGACY_CACHE_COMPATIBLE: ${{ (inputs.common_source_profile == 'manifest' || inputs.common_source_profile == '') && inputs.clang_version == 'default' && inputs.lto == 'thin' && !inputs.mlgo && inputs.afdo == '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.set-model.outputs.matrix) }}
@@ -245,8 +253,20 @@ jobs:
           BUILD_MODEL: ${{ inputs.model }}
           BUILD_MANIFEST: ${{ inputs.manifest }}
           BUILD_AFDO: ${{ inputs.afdo }}
+          COMMON_PROFILE: ${{ inputs.common_source_profile }}
+          COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
         run: |
           set -euo pipefail
+          case "$COMMON_PROFILE" in
+            manifest|'') ;;
+            Fresh16-5.15.227-power-backports-test)
+              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none && -z "$COMMON_OVERRIDE" ]] || {
+                echo "::error::Power test requires OP12R/OOS16_CUSTOM_227, release_type=none and a blank manual COMMON override."
+                exit 1
+              }
+              ;;
+            *) echo "::error::Invalid COMMON source profile"; exit 1 ;;
+          esac
           case "$BUILD_MODE" in
             full) ;;
             kernel|modules|selected|dtb)
@@ -350,7 +370,7 @@ jobs:
           op_config_json: ${{ toJSON(matrix) }}
           manifest: ${{ inputs.manifest }}
           clang_version: ${{ inputs.clang_version }}
-          common_branch_or_commit: ${{ inputs.common_branch_or_commit }}
+          common_branch_or_commit: ${{ inputs.common_source_profile == 'Fresh16-5.15.227-power-backports-test' && inputs.common_source_profile || inputs.common_branch_or_commit }}
           msm_branch_or_commit: ${{ inputs.msm_branch_or_commit }}
           vendor_branch_or_commit: ${{ inputs.vendor_branch_or_commit }}
           optimize_level: ${{ inputs.optimize_level }}
