@@ -7,6 +7,16 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      abi_recheck_only:
+        description: 'Compare existing Aston GKI build artifacts only (no kernel compile)'
+        required: true
+        type: boolean
+        default: false
+      aston_abi_candidate_run:
+        description: 'Candidate 5.15.227 Actions run ID for ABI-only mode'
+        required: false
+        type: string
+        default: '52812449824'
       aston_memory_experiments:
         description: 'Aston 5.15.227 test build: List-LRU / TLB batching (not production validated)'
         required: true
@@ -146,7 +156,58 @@ on:
         default: ''
 
 jobs:
+  abi-recheck:
+    name: Recheck existing Aston ABI (no kernel build)
+    if: ${{ inputs.abi_recheck_only }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BASELINE_RUN: ${{ inputs.aston_abi_baseline_run || '52788947497' }}
+      CANDIDATE_RUN: ${{ inputs.aston_abi_candidate_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and validate existing 5.15.227 artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BASELINE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$BASELINE_RUN" != "$CANDIDATE_RUN" ]]
+          root="$RUNNER_TEMP/aston-abi"
+          mkdir -p "$root/baseline/debug" "$root/candidate/debug" "$root/report"
+          for name in baseline candidate; do
+            if [[ "$name" == baseline ]]; then run="$BASELINE_RUN"; else run="$CANDIDATE_RUN"; fi
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-debug_kit --dir "$root/$name/debug"
+            python3 scripts/audit_aston_abi.py --validate-baseline-config "$root/$name/debug/gki-kernel/.config" --kernel-version 5.15.227
+            cp "$root/$name/debug/aston-abi-report.json" "$root/report/$name-inventory.json"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-DIST_DIR --dir "$root/$name/dist"
+            test -s "$root/$name/dist/vmlinux"
+          done
+          printf 'baseline=%s\ncandidate=%s\n' "$BASELINE_RUN" "$CANDIDATE_RUN" > "$root/report/runs.txt"
+      - name: Compare DWARF and, on tool failure, BTF
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/aston-abi"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools
+          abidiff --version > "$root/report/abidiff-version.txt"
+          bash scripts/compare_aston_full_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report"
+          for f in "$root/report/"*.status; do
+            echo "$(basename "$f"): $(cat "$f")" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Upload ABI recheck reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aston-abi-recheck
+          path: ${{ runner.temp }}/aston-abi/report/
+          if-no-files-found: warn
+
   set-model:
+    if: ${{ !inputs.abi_recheck_only }}
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -209,6 +270,7 @@ jobs:
   build:
     name: Build ${{ matrix.product }} Dragonw1nd
     needs: set-model
+    if: ${{ !inputs.abi_recheck_only }}
     runs-on: ubuntu-latest
     outputs:
       product: ${{ matrix.product }}
