@@ -16,6 +16,27 @@ on:
           - Pre-release
           - Release
         default: none
+      build_mode:
+        description: 'Build scope (partial modes are Aston compile-only, not releases)'
+        required: true
+        type: choice
+        options: [full, kernel, modules, selected, dtb]
+        default: full
+      selected_module:
+        description: 'Selected mode: exact existing vendor module directory (vendor/...)'
+        required: false
+        type: string
+        default: ''
+      upload_debug_telegram:
+        description: 'Upload full debug ZIP to Telegram for development builds'
+        required: false
+        type: boolean
+        default: true
+      upload_duplicate_artifacts:
+        description: 'Upload separate archives/AK3/partitions in addition to DIST_DIR'
+        required: false
+        type: boolean
+        default: true
       manifest:
         description: 'Select manifest'
         required: true
@@ -203,6 +224,11 @@ jobs:
       vendor_dlkm_sha256: ${{ steps.build.outputs.vendor_dlkm_sha256 }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUILD_MODE: ${{ inputs.build_mode || 'full' }}
+      SELECTED_MODULE: ${{ inputs.selected_module }}
+      BUILD_AFDO: ${{ inputs.afdo }}
+      BUILD_CACHE_VARIANT: ${{ format('{0}|{1}|{2}|{3}|{4}|{5}|{6}', inputs.manifest, inputs.clang_version, inputs.optimize_level, inputs.lto, inputs.mlgo, inputs.afdo, inputs.kernel_uname) }}
+      LEGACY_CACHE_COMPATIBLE: ${{ inputs.clang_version == 'default' && inputs.lto == 'thin' && !inputs.mlgo && inputs.afdo == '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.set-model.outputs.matrix) }}
@@ -212,11 +238,41 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Validate build scope
+        shell: bash
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+          BUILD_MODEL: ${{ inputs.model }}
+          BUILD_MANIFEST: ${{ inputs.manifest }}
+          BUILD_AFDO: ${{ inputs.afdo }}
+        run: |
+          set -euo pipefail
+          case "$BUILD_MODE" in
+            full) ;;
+            kernel|modules|selected|dtb)
+              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none && -z "$BUILD_AFDO" ]] || {
+                echo "::error::Partial builds require OP12R/OOS16_CUSTOM_227, release_type=none and no AFDO."
+                exit 1
+              }
+              if [[ "$BUILD_MODE" == selected ]]; then
+                [[ "$SELECTED_MODULE" =~ ^(\.\./)?vendor/[A-Za-z0-9._/-]+$ && "$SELECTED_MODULE" != *"/../"* && "$SELECTED_MODULE" != *"/.." && "$SELECTED_MODULE" != *"//"* ]] || {
+                  echo "::error::Select one exact vendor module directory."
+                  exit 1
+                }
+              fi
+              ;;
+            *) echo "::error::Invalid build mode"; exit 1 ;;
+          esac
+
       - name: Check Telegram secrets
         id: tg_check
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$BUILD_MODE" != full ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "${{ secrets.TG_BOT_TOKEN }}" ] || [ -z "${{ vars.TG_CHAT_ID }}" ] || [ -z "${{ secrets.TG_API_ID }}" ] || [ -z "${{ secrets.TG_API_HASH }}" ]; then
             echo "::warning::Telegram secrets not configured — notifications will be skipped (expected on forks)."
             echo "enabled=false" >> "${GITHUB_OUTPUT}"
@@ -343,7 +399,29 @@ jobs:
           mlgo: ${{ inputs.mlgo }}
           afdo: ${{ inputs.afdo }}
 
+      - name: Upload partial compile output
+        if: ${{ env.BUILD_MODE != 'full' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ env.BUILD_MODE }}-compile-only
+          path: ${{ env.DIST_DIR }}/partial/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 1
+
+      - name: Upload partial failure diagnostics
+        if: ${{ failure() && env.BUILD_MODE != 'full' && env.DIST_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ env.BUILD_MODE }}-diagnostics
+          path: |
+            ${{ env.DIST_DIR }}/partial/*.json
+            ${{ env.DIST_DIR }}/partial/BUILD_SCOPE.txt
+            ${{ env.DIST_DIR }}/partial/ccache-stats.txt
+          if-no-files-found: ignore
+
       - name: Distribution
+        if: ${{ env.BUILD_MODE == 'full' }}
         id: distribution
         uses: ./.github/distribution
         with:
@@ -352,7 +430,8 @@ jobs:
           tg_chat_id: ${{ vars.TG_CHAT_ID }}
           tg_thread_id: ${{ steps.tg_thread.outputs.thread_id }}
           tg_api_base: ${{ steps.tg_server.outputs.api_base }}
-          tg_send_debug: ${{ inputs.release_type == 'none' }}
+          tg_send_debug: ${{ inputs.release_type == 'none' && inputs.upload_debug_telegram }}
+          upload_duplicate_artifacts: ${{ inputs.upload_duplicate_artifacts }}
           release_type: ${{ inputs.release_type }}
           lto: ${{ inputs.lto }}
           optimize_level: ${{ inputs.optimize_level }}

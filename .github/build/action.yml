@@ -72,11 +72,14 @@ runs:
       run: |
         set -euo pipefail
 
-        CCACHE_DIR="${OUT_DIR}/ccache"
+        export CCACHE_DIR="${OUT_DIR}/ccache"
         echo "CCACHE_DIR=${CCACHE_DIR}" >> ${GITHUB_ENV}
         mkdir -p "${CCACHE_DIR}"
-        ccache -o compression=false
+        # Keep effective compression enabled to limit cache transfer/storage.
+        ccache -o compression=true
         ccache -M 5G
+        ccache -z
+        ccache -p
 
     - name: Set  KBuild Identity
       shell: bash
@@ -431,7 +434,69 @@ runs:
           )
         fi
 
+        BUILD_MODE="${BUILD_MODE:-full}"
+        PARTIAL_DIR="${DIST_DIR}/partial"
+        STATE_FILE="${OUT_DIR}/aston-full-build-state.json"
+        STATE_CAPTURE="${RUNNER_TEMP}/aston-build-source-${GITHUB_RUN_ID}.json"
+        STATE_TOOL="${GITHUB_WORKSPACE}/scripts/partial_build_state.py"
+        SELECTED_PATH=""
+        if [[ "$BUILD_MODE" != full ]]; then
+          [[ "${CODENAME}" == aston && "${TREE}" == mixed && "${kernelversion:-}" == 5.15.227 ]] || {
+            echo "::error::Partial build requires Aston mixed 5.15.227"
+            exit 1
+          }
+          mkdir -p "$PARTIAL_DIR"
+          printf 'mode=%s\nCompile-only output: not a flashable release, full KMI or boot/recovery certification.\n' "$BUILD_MODE" > "$PARTIAL_DIR/BUILD_SCOPE.txt"
+        fi
+        if [[ "$BUILD_MODE" == selected ]]; then
+          SELECTED_PATH="${SELECTED_MODULE#../}"
+          SELECTED_PATH="${SELECTED_PATH#vendor/}"
+          [[ -n "$SELECTED_PATH" && "$SELECTED_PATH" != /* &&
+             "$(realpath -e "${ROOT_DIR}/../vendor/$SELECTED_PATH")" == "$(realpath -e "${ROOT_DIR}/../vendor")/"* ]] || {
+            echo "::error::Selected module is not an existing vendor directory"; exit 1;
+          }
+        fi
+        STATE_FLAGS=()
+        for flag in "${MAKE_FLAGS[@]}"; do
+          [[ "$flag" =~ ^-j[0-9]+$ ]] || STATE_FLAGS+=("$flag")
+        done
+        STATE_ARGS=(--root "$ROOT_DIR" --out "$OUT_DIR" --state "$STATE_FILE" --capture "$STATE_CAPTURE"
+                    --build-config "$BUILD_CONFIG" --variant "$BUILD_CACHE_VARIANT"
+                    --flags "$(printf '%q ' "${STATE_FLAGS[@]}")")
+        if [[ "$BUILD_MODE" == full && "${CODENAME}" == aston && "${TREE}" == mixed && "${kernelversion:-}" == 5.15.227 ]]; then
+          # Never retain an older seal when a new full build is in progress.
+          rm -f "$STATE_CAPTURE"
+          RESTORED_EXTERNAL=false
+          OLD_STATE="${RUNNER_TEMP}/aston-old-state-${GITHUB_RUN_ID}.json"
+          rm -f "$OLD_STATE"
+          if [[ -s "$STATE_FILE" ]]; then cp "$STATE_FILE" "$OLD_STATE"; fi
+          rm -f "$STATE_FILE"
+          if [[ -z "${BUILD_AFDO:-}" ]]; then
+            if ! python3 "$STATE_TOOL" capture "${STATE_ARGS[@]}"; then
+              rm -f "$STATE_CAPTURE"
+              echo "::warning::Could not capture partial-build provenance; full build proceeds without reusable state"
+            fi
+          fi
+          if [[ -s "$STATE_CAPTURE" && -s "$OLD_STATE" && ! -e "${ROOT_DIR}/vendor" ]]; then
+            if python3 "$STATE_TOOL" restore-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+              RESTORED_EXTERNAL=true
+              echo "Matching external module object cache restored"
+            else
+              # The directory was absent before this restore attempt.
+              rm -rf -- "${ROOT_DIR}/vendor"
+              echo "External modules will be compiled with the existing ordered build"
+            fi
+          fi
+          # The previous remote cache remains intact; don't scan or archive a
+          # redundant local snapshot during this new full build.
+          rm -rf -- "${OUT_DIR}/aston-external-cache"
+        elif [[ "$BUILD_MODE" =~ ^(modules|selected|dtb)$ ]]; then
+          python3 "$STATE_TOOL" verify "${STATE_ARGS[@]}" --mode "$BUILD_MODE" --target "$SELECTED_PATH"
+          echo "Reusing full run $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run_id"])' "$STATE_FILE")" | tee -a "$PARTIAL_DIR/BUILD_SCOPE.txt"
+        fi
+
         MAKE_GOALS="Image Image.gz Image.lz4 modules"
+        [[ "$BUILD_MODE" != kernel ]] || MAKE_GOALS="Image Image.gz Image.lz4"
         if [[ "${TREE}" == "monolithic" ]]; then
           MAKE_GOALS+=" dtbs"
         fi
@@ -490,15 +555,42 @@ runs:
         # The same feature flags are applied to GKI and mixed MSM configs.
         configure_aston_options
 
-        echo " Building Kernel"
-        set -x
-        ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" ${AFDO_FLAG:+"${AFDO_FLAG}"} O="${OUT}" ${MAKE_GOALS} )
-        set +x
+        if [[ "$BUILD_MODE" == full && -s "$STATE_CAPTURE" ]]; then
+          if ! python3 "$STATE_TOOL" record-gki-config "${STATE_ARGS[@]}"; then
+            rm -f "$STATE_CAPTURE"
+            echo "::warning::Could not record configured GKI source; no reusable partial state"
+          fi
+        fi
+        if [[ "$BUILD_MODE" =~ ^(modules|selected|dtb)$ ]]; then
+          python3 "$STATE_TOOL" check-files "${STATE_ARGS[@]}"
+          echo "Reusing verified GKI vmlinux; skipping GKI image and in-tree module compilation"
+        else
+          echo " Building Kernel"
+          set -x
+          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" ${AFDO_FLAG:+"${AFDO_FLAG}"} O="${OUT}" ${MAKE_GOALS} )
+          set +x
+        fi
         _line
+        if [[ "$BUILD_MODE" == kernel ]]; then
+          # Only newly requested Image targets, never stale cached module tables.
+          for file in Image Image.gz Image.lz4; do
+            test -s "${OUT}/arch/arm64/boot/$file"
+            cp -p "${OUT}/arch/arm64/boot/$file" "$PARTIAL_DIR/"
+          done
+          cp -p "${OUT}/vmlinux" "${OUT}/.config" "$PARTIAL_DIR/"
+          layout_out=$(mktemp -d "${RUNNER_TEMP}/aston-kernel-inventory.XXXXXX")
+          mkdir -p "$layout_out/gki-kernel"
+          ln -s "${OUT}/vmlinux" "$layout_out/gki-kernel/vmlinux"
+          python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" --out-dir "$layout_out" --report "$PARTIAL_DIR/aston-abi-report.json"
+          rm -rf "$layout_out"
+          echo "Only current GKI Image/layouts; module CRC comparison requires Full Build" >> "$PARTIAL_DIR/BUILD_SCOPE.txt"
+          echo "duration=${SECONDS}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
 
         # The validated both profile is compiled into the shipped kernel.
         # For internally selected partial/off profiles, check both in a separate output tree.
-        if [[ "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
+        if [[ "$BUILD_MODE" == full && "${CODENAME}" == "aston" && "${kernelversion:-}" == "5.15.227" ]]; then
           mkdir -p "${DIST_DIR}/debug"
           printf '%s\n' "${ASTON_MEMORY_EXPERIMENTS:-off}" > "${DIST_DIR}/debug/aston-memory-profile.txt"
           if [[ "${ASTON_MEMORY_EXPERIMENTS:-off}" == "both" ]]; then
@@ -527,11 +619,13 @@ runs:
         MAKE_GOALS="modules_install"
         MODULES_STAGING_DIR="${OUT_DIR}/gki-kernel/modules_staging"
 
-        echo " Installing kernel modules to staging directory"
-        set -x
-        ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
-        set +x
-        _line
+        if [[ "$BUILD_MODE" == full ]]; then
+          echo " Installing kernel modules to staging directory"
+          set -x
+          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
+          set +x
+          _line
+        fi
 
         FILES=(
           arch/arm64/boot/Image
@@ -575,7 +669,7 @@ runs:
         # debug kit start
 
         DEBUG_KIT="${DIST_DIR}/debug/gki-kernel"
-        if [[ "${TREE}" == "mixed" ]]; then
+        if [[ "$BUILD_MODE" == full && "${TREE}" == "mixed" ]]; then
           mkdir -p "${DEBUG_KIT}"
           echo " Copying debug kit artifacts to ${DEBUG_KIT}"
           for FILE in "${FILES_DEBUG_KIT[@]}"; do
@@ -606,16 +700,20 @@ runs:
           _line
         else
 
-          # Create gki modules archive
-          ( 
-            MODULES=$(find ${MODULES_STAGING_DIR} -type f -name "*.ko")
-            echo " Archiving GKI modules to ${MODULES_ARCHIVE}"
-            tar --transform="s,.*/,," -czf ${DIST_DIR}/${MODULES_ARCHIVE} ${MODULES[@]}
-          )
+          # GKI archive is only part of a full build.
+          if [[ "$BUILD_MODE" == full ]]; then
+            (
+              MODULES=$(find ${MODULES_STAGING_DIR} -type f -name "*.ko")
+              echo " Archiving GKI modules to ${MODULES_ARCHIVE}"
+              tar --transform="s,.*/,," -czf ${DIST_DIR}/${MODULES_ARCHIVE} ${MODULES[@]}
+            )
+          fi
 
           export KERNEL_DIR="msm-kernel"
           OUT="${OUT_DIR}/msm-kernel"
           MAKE_GOALS="modules dtbs"
+          [[ "$BUILD_MODE" != modules ]] || MAKE_GOALS=modules
+          [[ "$BUILD_MODE" != dtb ]] || MAKE_GOALS=dtbs
           MAKE_FLAGS+=( KBUILD_MIXED_TREE="${DIST_DIR}" )
           DEBUG_KIT="${DIST_DIR}/debug/msm-kernel"
 
@@ -646,29 +744,48 @@ runs:
 
           configure_aston_options
 
-          echo " Building Kernel"
-          set -x
-          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" ${MAKE_GOALS} )
-          set +x
-          _line
+          if [[ "$BUILD_MODE" == full && -s "$STATE_CAPTURE" ]]; then
+            if ! python3 "$STATE_TOOL" record-msm-config "${STATE_ARGS[@]}"; then
+              rm -f "$STATE_CAPTURE"
+              echo "::warning::Could not record configured MSM source; no reusable partial state"
+            fi
+          fi
+          if [[ "$BUILD_MODE" == selected ]]; then
+            python3 "$STATE_TOOL" check-msm-config "${STATE_ARGS[@]}"
+            echo "Reusing verified MSM module state; building only selected external directory"
+          else
+            echo " Building Kernel"
+            set -x
+            ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" ${MAKE_GOALS} )
+            set +x
+            _line
+          fi
 
           MAKE_GOALS="modules_install"
           MODULES_STAGING_DIR="${OUT_DIR}/msm-kernel/modules_staging"
-
-          echo " Installing kernel modules to staging directory"
-          set -x
-          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
-          set +x
-          _line
+          if [[ "$BUILD_MODE" =~ ^(modules|selected)$ ]]; then
+            MODULES_STAGING_DIR=$(mktemp -d "${RUNNER_TEMP}/aston-modules.XXXXXX")
+          fi
+          if [[ "$BUILD_MODE" =~ ^(full|modules)$ ]]; then
+            echo " Installing kernel modules to staging directory"
+            set -x
+            ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" O="${OUT}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" ${MAKE_GOALS} )
+            set +x
+            _line
+          fi
 
           MAKE_GOALS="dtbs_install"
           INSTALL_DTBS_PATH="${OUT_DIR}/msm-kernel/dtb_staging"
-          
-          echo " Installing dtbs to staging directory (serial to avoid install -D race)"
-          set -x
-          ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" -j1 O="${OUT}" INSTALL_DTBS_PATH="${INSTALL_DTBS_PATH}" DTB_TYPES="${DTB_TYPES}" ${MAKE_GOALS} )
-          set +x
-          _line
+          if [[ "$BUILD_MODE" == dtb ]]; then
+            INSTALL_DTBS_PATH=$(mktemp -d "${RUNNER_TEMP}/aston-dtbs.XXXXXX")
+          fi
+          if [[ "$BUILD_MODE" =~ ^(full|dtb)$ ]]; then
+            echo " Installing dtbs to staging directory (serial to avoid install -D race)"
+            set -x
+            ( cd "${OUT}" && make "${MAKE_FLAGS[@]}" -j1 O="${OUT}" INSTALL_DTBS_PATH="${INSTALL_DTBS_PATH}" DTB_TYPES="${DTB_TYPES}" ${MAKE_GOALS} )
+            set +x
+            _line
+          fi
         fi
 
         # Rename file name since modules to be archived from now on are either full set of modules (monolithic tress) or devive-kernel modules
@@ -683,7 +800,17 @@ runs:
           KERNEL_SRC="${ROOT_DIR}/${KERNEL_DIR}"
         )
 
-        if [[ -f "${ROOT_DIR}/oplus/config/modules.ext.${KERNEL_VERSION}.oplus" ]]; then
+        SELECTED_BUILT=0
+        if [[ "$BUILD_MODE" == full && "${RESTORED_EXTERNAL:-false}" == true ]]; then
+          if ! python3 "$STATE_TOOL" check-full-external "${STATE_ARGS[@]}" --state "$OLD_STATE"; then
+            rm -rf -- "${ROOT_DIR}/vendor"
+            echo "Rebuilding external modules due to changed dependency inputs"
+          fi
+        fi
+        if [[ "$BUILD_MODE" == modules ]]; then
+          python3 "$STATE_TOOL" clear-external-symvers "${STATE_ARGS[@]}"
+        fi
+        if [[ "$BUILD_MODE" != dtb && -f "${ROOT_DIR}/oplus/config/modules.ext.${KERNEL_VERSION}.oplus" ]]; then
           export OPLUS_ARCH_EXTENDS=y
 
           # OPLUS ext modules list
@@ -697,6 +824,9 @@ runs:
 
           echo " Compiling vendor modules (oplus)"
           for EXT_MOD in "${EXT_OPLUS[@]}"; do
+            if [[ "$BUILD_MODE" == selected && "${EXT_MOD#../vendor/}" != "$SELECTED_PATH" ]]; then
+              continue
+            fi
             if [[ ! -d "${ROOT_DIR}/${EXT_MOD}" ]]; then
               echo "WARNING: The following module path does not exist : ${EXT_MOD}" >&2
               continue
@@ -707,9 +837,13 @@ runs:
 
             # The object files will be stored here
             mkdir -p ${OUT}/${EXT_MOD_REL}
+            if [[ "$BUILD_MODE" == selected ]]; then
+              python3 "$STATE_TOOL" check-selected-table "${STATE_ARGS[@]}" --selected-table "${OUT}/${EXT_MOD_REL}/Module.symvers"
+            fi
 
             make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} "${OPLUS_FLAGS[@]}"
             make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} "${OPLUS_FLAGS[@]}" INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH=${MODULES_STAGING_DIR} INSTALL_MOD_DIR="extra/${EXT_MOD}" modules_install
+            if [[ "$BUILD_MODE" == selected ]]; then SELECTED_BUILT=$((SELECTED_BUILT + 1)); fi
             set +x
           done
           _line
@@ -754,6 +888,10 @@ runs:
         echo "Compiling vendor modules (qcom)"
 
         for EXT_MOD in "${EXT_MODULES[@]}"; do
+            [[ "$BUILD_MODE" != dtb ]] || break
+            if [[ "$BUILD_MODE" == selected && "${EXT_MOD#../vendor/}" != "$SELECTED_PATH" ]]; then
+              continue
+            fi
             if [[ ! -d "${ROOT_DIR}/${EXT_MOD}" ]]; then
               echo "WARNING: The following module path does not exist : ${EXT_MOD}" >&2
               continue
@@ -765,21 +903,39 @@ runs:
 
             # The object files will be stored here
             mkdir -p ${OUT}/${EXT_MOD_REL}
+            if [[ "$BUILD_MODE" == selected ]]; then
+              python3 "$STATE_TOOL" check-selected-table "${STATE_ARGS[@]}" --selected-table "${OUT}/${EXT_MOD_REL}/Module.symvers"
+            fi
 
             make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT}
             make -C "${EXT_MOD}" M="${EXT_MOD_REL}" "${MAKE_FLAGS[@]}" O=${OUT} INSTALL_MOD_STRIP=1 INSTALL_MOD_PATH="${MODULES_STAGING_DIR}" INSTALL_MOD_DIR="extra/${EXT_MOD}" modules_install
+            if [[ "$BUILD_MODE" == selected ]]; then SELECTED_BUILT=$((SELECTED_BUILT + 1)); fi
             set +x
         done
         _line
 
-        find "${MODULES_STAGING_DIR}" -name "${QCACLD_DEV_NAME}.ko" -execdir mv -f -- "{}" "qca_cld3_${QCACLD_DEV_NAME}.ko" \;
-
-        # Create modules archive
-        ( 
-          MODULES=$(find ${MODULES_STAGING_DIR} -type f -name "*.ko")
-          echo " Archiving GKI modules to ${MODULES_ARCHIVE}"
-          tar --transform="s,.*/,," -czf ${DIST_DIR}/${MODULES_ARCHIVE} ${MODULES[@]}
-        )
+        if [[ "$BUILD_MODE" == selected ]]; then
+          [[ "$SELECTED_BUILT" == 1 ]] || { echo "::error::Selected path not uniquely present in existing external module build list"; exit 1; }
+          python3 "$STATE_TOOL" check-exports "${STATE_ARGS[@]}"
+        fi
+        if [[ "$BUILD_MODE" =~ ^(full|modules|selected)$ ]]; then
+          find "${MODULES_STAGING_DIR}" -name "${QCACLD_DEV_NAME}.ko" -execdir mv -f -- "{}" "qca_cld3_${QCACLD_DEV_NAME}.ko" \;
+        fi
+        if [[ "$BUILD_MODE" =~ ^(modules|selected)$ ]]; then
+          python3 "${GITHUB_WORKSPACE}/scripts/audit_partial_modules.py" --out "$OUT_DIR" --staging "$MODULES_STAGING_DIR" --report "$PARTIAL_DIR/module-abi-report.json"
+          # Preserve relative paths and duplicate filenames; no partition or release packaging.
+          ( cd "$MODULES_STAGING_DIR" && find . -type f -name '*.ko' -print0 | tar --null -czf "$PARTIAL_DIR/modules.tar.gz" -T - )
+          cp "${OUT}/.config" "$PARTIAL_DIR/msm.config"
+          echo "duration=${SECONDS}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ "$BUILD_MODE" == full ]]; then
+          (
+            MODULES=$(find ${MODULES_STAGING_DIR} -type f -name "*.ko")
+            echo " Archiving GKI modules to ${MODULES_ARCHIVE}"
+            tar --transform="s,.*/,," -czf ${DIST_DIR}/${MODULES_ARCHIVE} ${MODULES[@]}
+          )
+        fi
 
 
         if [[ "${SOC_VENDOR:-qcom}" == "qcom" ]]; then
@@ -815,6 +971,14 @@ runs:
           _line
         fi
 
+        if [[ "$BUILD_MODE" == dtb ]]; then
+          find "$INSTALL_DTBS_PATH" -type f \( -name '*.dtb' -o -name '*.dtbo' \) -print -quit | grep -q . || {
+            echo "::error::No DTBs/DTBOs produced"; exit 1;
+          }
+          tar -czf "$PARTIAL_DIR/dtbs.tar.gz" -C "$INSTALL_DTBS_PATH" .
+          echo "duration=${SECONDS}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         set -x
         echo " Copying dtbs and dtbos to DIST_DIR"
         cp $(find ${INSTALL_DTBS_PATH} -type f \( -name "*.dtb" -o -name "*.dtbo" \)) ${DIST_DIR} || true
@@ -851,12 +1015,41 @@ runs:
         _line
         # debug kit end
 
+        if [[ -s "$STATE_CAPTURE" && "$BUILD_MODE" == full ]]; then
+          if ! python3 "$STATE_TOOL" seal "${STATE_ARGS[@]}"; then
+            rm -f "$STATE_FILE"
+            echo "::warning::Full build succeeded without reusable partial-build state"
+          fi
+        fi
+        if [[ "$BUILD_MODE" == full && "${CODENAME}" == aston && ! -s "$STATE_FILE" ]]; then
+          rm -rf -- "${OUT_DIR}/aston-external-cache"
+        fi
         echo "duration=${SECONDS}" >> "${GITHUB_OUTPUT}"
 
-    - name: Cleanup old build cache
+    - name: Ccache statistics (this run)
+      if: ${{ always() && env.CCACHE_DIR != '' }}
       shell: bash
       run: |
-        echo "WARNING: Deleting build cache..." >&2
+        ccache -s -v
+        if [[ "${BUILD_MODE:-full}" != full && -d "${DIST_DIR}/partial" ]]; then
+          ccache -s -v > "${DIST_DIR}/partial/ccache-stats.txt"
+        fi
+
+    - name: Hash partial compile output
+      if: ${{ env.BUILD_MODE != 'full' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "${DIST_DIR}/partial"
+        find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+        test -s SHA256SUMS
+        printf '### %s compile-only build\nNo flashable release or recovery certification. See BUILD_SCOPE.txt and checksums.\n' "$BUILD_MODE" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Cleanup stale module staging
+      if: ${{ env.BUILD_MODE == 'full' }}
+      shell: bash
+      run: |
+        echo "Removing stale module staging releases (keeping previous Actions caches)"
 
         if [[ -n "${CUSTOM_LOCALVERSION:-}" ]]; then
           find "${OUT_DIR}/gki-kernel/modules_staging/lib/modules" -mindepth 1 -maxdepth 1 -type d ! -name "${kernelversion}-${ANDROID_RELEASE}-${CUSTOM_LOCALVERSION}" -exec rm -rfv {} +
@@ -868,15 +1061,8 @@ runs:
             find "${OUT_DIR}/msm-kernel/modules_staging/lib/modules" -mindepth 1 -maxdepth 1 -type d ! -name "${msm_kernel_release}" -exec rm -rfv {} +
         fi
 
-        gh cache delete cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }} || true
-
-    - name: Save build cache
-      uses: actions/cache/save@v5
-      with:
-        path: ${{ env.OUT_DIR }}
-        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }}
-
     - name: Create Kernel ZIP
+      if: ${{ env.BUILD_MODE == 'full' }}
       id: create_ak3_zip
       shell: bash
       run: |
@@ -916,7 +1102,7 @@ runs:
 
     - name: Create dtb.img
       id: create_dtb
-      if: ${{ inputs.compile_dlkm == 'true' }}
+      if: ${{ env.BUILD_MODE == 'full' && inputs.compile_dlkm == 'true' }}
       shell: bash
       run: |
         cd "${ROOT_DIR}"
@@ -960,6 +1146,7 @@ runs:
         fi
 
     - name: Create boot image
+      if: ${{ env.BUILD_MODE == 'full' }}
       id: create_boot
       shell: bash
       run: |
@@ -1111,7 +1298,7 @@ runs:
         echo "::endgroup::"
 
     - name: Create system_dlkm Image
-      if: ${{ inputs.compile_dlkm == 'true' }}
+      if: ${{ env.BUILD_MODE == 'full' && inputs.compile_dlkm == 'true' }}
       id: create_system_dlkm
       shell: bash
       run: |
@@ -1326,7 +1513,7 @@ runs:
 
     - name: Create vendor_boot
       id: create_vendor_boot
-      if: ${{ inputs.compile_dlkm == 'true' }}
+      if: ${{ env.BUILD_MODE == 'full' && inputs.compile_dlkm == 'true' }}
       shell: bash
       run: |
         PREBUILTS="${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/vendor_boot"
@@ -1609,7 +1796,7 @@ runs:
 
     - name: Create vendor_dlkm
       id: create_vendor_dlkm
-      if: ${{ inputs.compile_dlkm == 'true' }}
+      if: ${{ env.BUILD_MODE == 'full' && inputs.compile_dlkm == 'true' }}
       shell: bash
       run: |
         PREBUILTS="${KERNEL_KIT}/device/${CODENAME}-${OS_SHORT}/vendor_dlkm"
@@ -1954,7 +2141,7 @@ runs:
         tar -czf "${DIST_DIR}/vendor_dlkm_archive.tar.gz" -C "${VENDOR_DLKM_STAGING_DIR}" .
 
     - name: Audit Aston DLKM dependencies and module CRCs
-      if: ${{ inputs.compile_dlkm == 'true' && env.CODENAME == 'aston' }}
+      if: ${{ env.BUILD_MODE == 'full' && inputs.compile_dlkm == 'true' && env.CODENAME == 'aston' }}
       shell: bash
       run: |
         # Start report-only to expose existing device/module packaging issues
@@ -1963,7 +2150,7 @@ runs:
           --out-dir "${OUT_DIR}" --dist-dir "${DIST_DIR}"
 
     - name: Inventory Aston kernel ABI and selected layouts
-      if: ${{ env.CODENAME == 'aston' }}
+      if: ${{ env.BUILD_MODE == 'full' && env.CODENAME == 'aston' }}
       shell: bash
       run: |
         # 52788947497 is a verified successful OOS16 5.15.227 build with
@@ -1998,6 +2185,7 @@ runs:
           --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json" "${args[@]}"
 
     - name: Hash distribution artifacts
+      if: ${{ env.BUILD_MODE == 'full' }}
       id: hash
       shell: bash
       run: |
@@ -2013,6 +2201,7 @@ runs:
         fi
 
     - name: Format build time
+      if: ${{ env.BUILD_MODE == 'full' }}
       id: format_build_time
       shell: bash
       run: |
@@ -2028,6 +2217,7 @@ runs:
         echo "duration=${duration}" >> "${GITHUB_OUTPUT}"
 
     - name: Push build Summary
+      if: ${{ env.BUILD_MODE == 'full' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -2073,3 +2263,10 @@ runs:
           echo "> ## CCache Statistics :"
           echo "> $(ccache -s -v)"
         } >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Save successful full build cache
+      if: ${{ env.BUILD_MODE == 'full' }}
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ env.OUT_DIR }}
+        key: ${{ env.BUILD_CACHE_KEY }}

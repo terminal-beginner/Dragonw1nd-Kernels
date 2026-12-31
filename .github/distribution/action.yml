@@ -74,6 +74,11 @@ inputs:
     type: string
     default: ''
 
+  upload_duplicate_artifacts:
+    description: 'Upload separate archives, AK3 and partition artifacts'
+    required: false
+    default: 'true'
+
 runs:
   using: composite
   steps:
@@ -84,18 +89,23 @@ runs:
         path: ${{ env.DIST_DIR }}
 
     - name: Upload tar archives
+      if: ${{ inputs.upload_duplicate_artifacts == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: ${{ env.CODENAME }}-${{ env.OS_SHORT }}-archives
         path: ${{ env.DIST_DIR }}/*.tar.gz
+        compression-level: 0
 
     - name: Upload zip archives - AK3
+      if: ${{ inputs.upload_duplicate_artifacts == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: ${{ env.CODENAME }}-${{ env.OS_SHORT }}-ak3
         path: ${{ env.DIST_DIR }}/*.zip
+        compression-level: 0
 
     - name: Upload partition images
+      if: ${{ inputs.upload_duplicate_artifacts == 'true' }}
       uses: actions/upload-artifact@v4
       with:
         name: ${{ env.CODENAME }}-${{ env.OS_SHORT }}-partitions
@@ -138,7 +148,7 @@ runs:
         set -euo pipefail
 
         DEBUG_ZIP="/tmp/debug-common-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${GITHUB_RUN_NUMBER}.zip"
-        ( cd "${DIST_DIR}" && zip -r9 "${DEBUG_ZIP}" ./* >/dev/null )
+        ( cd "${DIST_DIR}" && zip -r1 "${DEBUG_ZIP}" ./* >/dev/null )
         echo "zip_path=${DEBUG_ZIP}" >> "${GITHUB_OUTPUT}"
 
     - name: Download Wireless Firmware Module for Nethunter

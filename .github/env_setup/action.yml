@@ -440,11 +440,34 @@ runs:
         echo "Clang detected ✅"
         echo "::endgroup::"
 
+    - name: Resolve compatible build cache key
+      shell: bash
+      env:
+        CACHE_OPTIMIZE: ${{ inputs.optimize_level }}
+        CACHE_UNAME: ${{ inputs.kernel_uname }}
+      run: |
+        set -euo pipefail
+        old="cache-${CODENAME}-${OS_SHORT}-${CACHE_OPTIMIZE}-${CACHE_UNAME}-${KERNEL_VERSION}${CACHE_SUFFIX:-}"
+        variant=$(printf '%s\n' "$BUILD_CACHE_VARIANT" "$CLANG_VERSION" "$(sha256sum "$(command -v clang)" | cut -d' ' -f1)" | sha256sum | cut -c1-24)
+        prefix="cache-v2-${old#cache-}-${variant}-full-"
+        echo "BUILD_CACHE_PREFIX=$prefix" >> "$GITHUB_ENV"
+        echo "BUILD_CACHE_KEY=${prefix}${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+        # The old key is only a migration fallback for default full/kernel runs.
+        # Modules/DTB reuse requires a newly sealed full-build cache.
+        if [[ "${LEGACY_CACHE_COMPATIBLE:-false}" == true && "$BUILD_MODE" =~ ^(full|kernel)$ ]]; then
+          echo "BUILD_CACHE_LEGACY=$old" >> "$GITHUB_ENV"
+        else
+          echo "BUILD_CACHE_LEGACY=" >> "$GITHUB_ENV"
+        fi
+
     - name: Restore build cache
       uses: actions/cache/restore@v5
       with:
         path: ${{ env.OUT_DIR }}
-        key: cache-${{ env.CODENAME }}-${{ env.OS_SHORT }}-${{ inputs.optimize_level }}-${{ inputs.kernel_uname }}-${{ env.KERNEL_VERSION }}${{ env.CACHE_SUFFIX }}
+        key: ${{ env.BUILD_CACHE_KEY }}
+        restore-keys: |
+          ${{ env.BUILD_CACHE_PREFIX }}
+          ${{ env.BUILD_CACHE_LEGACY }}
 
     - name: Fast build mtime hack
       shell: bash
