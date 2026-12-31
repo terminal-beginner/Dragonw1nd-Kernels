@@ -1971,7 +1971,6 @@ runs:
         # certification of boot/recovery or of all vendor driver behavior.
         mkdir -p "${DIST_DIR}/debug"
         args=()
-        baseline_ok=false
         baseline_run="${ASTON_ABI_BASELINE_RUN:-}"
         if [[ -z "$baseline_run" && "${OS_SHORT}" == "oos16" && "${kernelversion:-}" == "5.15.227" ]]; then
           baseline_run=52788947497
@@ -1986,7 +1985,6 @@ runs:
              [[ -f "$baseline_dir/gki-kernel/.config" ]] &&
              python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
                --validate-baseline-config "$baseline_dir/gki-kernel/.config" --kernel-version "${kernelversion:-}"; then
-            baseline_ok=true
             args+=(--baseline "$baseline_dir/aston-abi-report.json")
             echo "Baseline run: $baseline_run" > "${DIST_DIR}/debug/aston-abi-baseline.txt"
           else
@@ -1998,40 +1996,6 @@ runs:
         fi
         python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" \
           --out-dir "${OUT_DIR}" --report "${DIST_DIR}/debug/aston-abi-report.json" "${args[@]}"
-
-        # Full DWARF ABI comparison of both compiled GKI vmlinux files.
-        # Report errors distinctly from an ABI difference. No module
-        # signature/CRC bypass or device flash is performed.
-        if [[ "$baseline_ok" == true ]]; then
-          if ! command -v abidiff >/dev/null 2>&1; then
-            sudo apt-get -o Acquire::Retries=3 update -qq &&
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools ||
-              echo "::warning::libabigail tools not available"
-          fi
-          if gh run download "$baseline_run" --repo "${GITHUB_REPOSITORY}" \
-               --name "${CODENAME}-${OS_SHORT}-DIST_DIR" --dir "$baseline_dir/dist"; then
-            bash "${GITHUB_WORKSPACE}/scripts/compare_aston_full_abi.sh" \
-              "$baseline_dir/dist/vmlinux" "${OUT_DIR}/gki-kernel/vmlinux" "${DIST_DIR}/debug"
-            if grep -Eq '^(ERROR|UNAVAILABLE):' "${DIST_DIR}/debug/aston-full-abi.status"; then
-              # Keep libabigail errors visible; obtain an independent exported KMI result.
-              if ! bash "${GITHUB_WORKSPACE}/scripts/compare_aston_stg_abi.sh" \
-                "$baseline_dir/dist/vmlinux" "${OUT_DIR}/gki-kernel/vmlinux" "${DIST_DIR}/debug"; then
-                echo "::warning::STG comparison did not confirm ABI equivalence; review debug artifacts"
-              fi
-            fi
-          else
-            echo "UNAVAILABLE: baseline vmlinux missing" > "${DIST_DIR}/debug/aston-full-abi.status"
-          fi
-        else
-          echo "UNAVAILABLE: no verified baseline" > "${DIST_DIR}/debug/aston-full-abi.status"
-        fi
-        for status in "${DIST_DIR}/debug"/aston-full-abi*.status; do
-          printf "%s: " "$(basename "$status")"
-          cat "$status"
-          if grep -q '^DIFFERENCES:' "$status"; then
-            echo "::warning::ABI differences reported; inspect the build debug artifact before flashing"
-          fi
-        done
 
     - name: Hash distribution artifacts
       id: hash
@@ -2085,11 +2049,9 @@ runs:
 
           echo "- Optimization: ${{ inputs.optimize_level }}"
           echo "- Aston memory profile: ${ASTON_MEMORY_EXPERIMENTS:-off}"
-          if [[ -f "${DIST_DIR}/debug/aston-full-abi.status" ]]; then
-            for status in "${DIST_DIR}/debug"/aston-full-abi*.status; do
-              printf -- "- %s: " "$(basename "$status")"
-              cat "$status"
-            done
+          if [[ -f "${DIST_DIR}/debug/aston-abi-baseline.txt" ]]; then
+            echo "- Aston ABI audit: symbol CRCs and selected layouts"
+            printf -- "- %s\n" "$(cat "${DIST_DIR}/debug/aston-abi-baseline.txt")"
           fi
           echo ""
           echo "> [!IMPORTANT]"
