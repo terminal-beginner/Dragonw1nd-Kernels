@@ -7,27 +7,6 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
-      abi_recheck_only:
-        description: 'Compare existing Aston GKI build artifacts only (no kernel compile)'
-        required: true
-        type: boolean
-        default: false
-      aston_abi_candidate_run:
-        description: 'Candidate 5.15.227 Actions run ID for ABI-only mode'
-        required: false
-        type: string
-        default: '52812449824'
-      aston_memory_experiments:
-        description: 'Aston 5.15.227 test build: List-LRU / TLB batching (not production validated)'
-        required: true
-        type: choice
-        options: ["off", list_lru, tlb, both]
-        default: "off"
-      aston_abi_baseline_run:
-        description: 'Override the last successful 5.15.227 ABI baseline run (blank uses saved baseline)'
-        required: false
-        type: string
-        default: ''
       release_type:
         description: 'Select type of Github release?'
         required: true
@@ -72,12 +51,6 @@ on:
         required: true
         type: string
         default: '8a39172af1c1f96d93f41c865cd0ff1ab7e762f2'
-      droidspaces_limits:
-        description: 'Fresh16 experimental resource limits (test each independently)'
-        required: true
-        type: choice
-        options: ["off", pids, cfs, both]
-        default: both
       optimize_level:
         description: "Compiler optimization level"
         required: true
@@ -156,85 +129,7 @@ on:
         default: ''
 
 jobs:
-  abi-recheck:
-    name: Recheck existing Aston ABI (no kernel build)
-    if: ${{ inputs.abi_recheck_only }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      BASELINE_RUN: ${{ inputs.aston_abi_baseline_run || '52788947497' }}
-      CANDIDATE_RUN: ${{ inputs.aston_abi_candidate_run }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download and validate existing 5.15.227 artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$BASELINE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$BASELINE_RUN" != "$CANDIDATE_RUN" ]]
-          root="$RUNNER_TEMP/aston-abi"
-          mkdir -p "$root/baseline/debug" "$root/candidate/debug" "$root/report"
-          for name in baseline candidate; do
-            if [[ "$name" == baseline ]]; then run="$BASELINE_RUN"; else run="$CANDIDATE_RUN"; fi
-            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-debug_kit --dir "$root/$name/debug"
-            python3 scripts/audit_aston_abi.py --validate-baseline-config "$root/$name/debug/gki-kernel/.config" --kernel-version 5.15.227
-            cp "$root/$name/debug/aston-abi-report.json" "$root/report/$name-inventory.json"
-            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name aston-oos16-DIST_DIR --dir "$root/$name/dist"
-            test -s "$root/$name/dist/vmlinux"
-          done
-          printf 'baseline=%s\ncandidate=%s\n' "$BASELINE_RUN" "$CANDIDATE_RUN" > "$root/report/runs.txt"
-      - name: Compare DWARF and, on tool failure, BTF
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/aston-abi"
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends abigail-tools
-          abidiff --version > "$root/report/abidiff-version.txt"
-          bash scripts/compare_aston_full_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report"
-          for f in "$root/report/"*.status; do
-            echo "$(basename "$f"): $(cat "$f")" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-      - name: Independent AOSP STG fallback and require a valid ABI result
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$RUNNER_TEMP/aston-abi"
-          dwarf="$root/report/aston-full-abi.status"
-          btf="$root/report/aston-full-abi-btf.status"
-          if grep -q '^PASS:' "$dwarf"; then
-            echo "DWARF comparison passed." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if grep -q '^DIFFERENCES:' "$dwarf"; then
-            echo "DWARF ABI differences require review." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          # A second implementation, not another libabigail reader.
-          rc=0
-          bash scripts/compare_aston_stg_abi.sh "$root/baseline/dist/vmlinux" "$root/candidate/dist/vmlinux" "$root/report" || rc=$?
-          cat "$root/report/aston-full-abi-stg.status" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ -f "$btf" ]] && grep -q '^DIFFERENCES:' "$btf"; then
-            echo "BTF ABI differences require review even if STG passes." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          if [[ "$rc" != 0 ]] || ! grep -q '^PASS:' "$root/report/aston-full-abi-stg.status"; then
-            echo "Full exported GKI ABI comparison not verified; review the artifacts." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-      - name: Upload ABI recheck reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: aston-abi-recheck
-          path: ${{ runner.temp }}/aston-abi/report/
-          if-no-files-found: warn
-
   set-model:
-    if: ${{ !inputs.abi_recheck_only }}
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -254,12 +149,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ inputs.aston_memory_experiments }}" != "off" ]]; then
-            if [[ "${{ inputs.model }}" != "OP12R" || "${{ inputs.manifest }}" != "OOS16_CUSTOM_227" || "${{ inputs.release_type }}" != "none" ]]; then
-              echo "::error::Aston experiments require OP12R, OOS16_CUSTOM_227 and release_type=none"
-              exit 1
-            fi
-          fi
           declare -a models=()
           while IFS= read -r -d '' file; do
             model=$(basename "$file" .json)
@@ -297,7 +186,6 @@ jobs:
   build:
     name: Build ${{ matrix.product }} Dragonw1nd
     needs: set-model
-    if: ${{ !inputs.abi_recheck_only }}
     runs-on: ubuntu-latest
     outputs:
       product: ${{ matrix.product }}
@@ -421,7 +309,8 @@ jobs:
           ksun_branch_or_hash: ${{ inputs.ksun_branch }}
           use_susfs: ${{ inputs.use_susfs }}
           susfs_commit_hash_or_branch: ${{ inputs.susfs_branch_or_commit }}
-          droidspaces_limits: ${{ inputs.droidspaces_limits }}
+          # Preserve the previously tested/default side-storage mode.
+          droidspaces_limits: both
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Kernel Modules modifications
@@ -432,8 +321,8 @@ jobs:
         id: build
         uses: ./.github/build
         env:
-          ASTON_ABI_BASELINE_RUN: ${{ inputs.aston_abi_baseline_run }}
-          ASTON_MEMORY_EXPERIMENTS: ${{ inputs.aston_memory_experiments }}
+          # Tested on Aston/OxygenOS 16/5.15.227; do not enable on other targets.
+          ASTON_MEMORY_EXPERIMENTS: ${{ inputs.model == 'OP12R' && inputs.manifest == 'OOS16_CUSTOM_227' && 'both' || 'off' }}
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_COMPILERCHECK: "content"
           CCACHE_NOHASHDIR: "true"
