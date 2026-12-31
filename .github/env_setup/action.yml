@@ -344,6 +344,7 @@ runs:
       shell: bash
       env:
         COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
+        VENDOR_OVERRIDE: ${{ inputs.vendor_branch_or_commit }}
       run: |
         set -euo pipefail
 
@@ -366,13 +367,18 @@ runs:
         fi
 
         cd "${ANDROID_BUILD_TOP}"
-        if [[ -z "${{ inputs.vendor_branch_or_commit }}" ]]; then
+        if [[ -z "$VENDOR_OVERRIDE" ]]; then
           echo "Custom branch or commit not specified, proceeding on current HEAD of vendor modules and device tree branch"
           echo "Current HEAD for vendor modules repo is at:"
           git show HEAD --no-patch
+        elif [[ "$VENDOR_OVERRIDE" == Fresh16-5.15.227-power-backports-test ]]; then
+          git fetch --no-tags --depth=1 https://github.com/terminal-beginner/android_kernel_modules_and_devicetree_oneplus_sm8550.git "refs/heads/$VENDOR_OVERRIDE"
+          git checkout --detach FETCH_HEAD
+          echo "Power backport vendor source at:"
+          git show HEAD --no-patch
         else
           git fetch --all --depth=1
-          git checkout "${{ inputs.vendor_branch_or_commit }}"
+          git checkout "$VENDOR_OVERRIDE" --
           echo "Current HEAD for vendor modules repo is at:"
           git show HEAD --no-patch
         fi
