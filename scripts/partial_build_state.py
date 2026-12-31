@@ -182,7 +182,8 @@ def setting_digest(args):
               "build_config": sha(args.build_config) if args.build_config.is_file() else None,
               "compiler": sha(Path(subprocess.check_output(["which", "clang"], text=True).strip()).resolve()),
               "toolchain_version": subprocess.check_output(["clang", "--version"], text=True),
-              "build_script": sha(Path(os.environ["GITHUB_WORKSPACE"]) / ".github/build/action.yml") if os.environ.get("GITHUB_WORKSPACE") else None}
+              "build_script": sha(Path(os.environ["GITHUB_WORKSPACE"]) / ".github/build/action.yml") if os.environ.get("GITHUB_WORKSPACE") else None,
+              "build_shell": sha(Path(os.environ["GITHUB_WORKSPACE"]) / "scripts/build_kernel_scope.sh") if os.environ.get("GITHUB_WORKSPACE") else None}
     return compact(fields)
 
 
