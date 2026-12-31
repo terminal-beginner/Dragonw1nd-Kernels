@@ -30,7 +30,7 @@ on:
           - LOS_23_2
           - HOS
           - CUSTOM
-        default: OOS16_CUSTOM
+        default: OOS16_CUSTOM_227
       use_opt_patches:
         description: 'Do you want to add optimization patches in kernel?'
         required: true
@@ -62,7 +62,7 @@ on:
         required: true
         type: choice
         options: [none, thin, full]
-        default: none
+        default: thin
       clang_version:
         description: "Select Compiler version"
         required: true
@@ -82,21 +82,21 @@ on:
       kernel_uname:
         description: 'Kernel uname'
         type: string
-        default: ''
+        default: 'Bright-Star+'
       susfs_branch_or_commit:
         description: 'Enter SusFS Branch or commit hash'
         type: string
         default: ''
       vendor_branch_or_commit:
-        description: 'Enter vendor modules and device tree branch or commit hash'
+        description: 'Advanced: vendor modules/device tree branch or commit (blank uses manifest)'
         type: string
         default: ''
       common_branch_or_commit:
-        description: 'Enter COMMON kernel branch or commit hash'
+        description: 'Advanced: COMMON kernel branch or commit (blank uses manifest)'
         type: string
         default: ''
       msm_branch_or_commit:
-        description: 'Enter MSM kernel branch or commit hash'
+        description: 'Advanced: MSM kernel branch or commit (blank uses manifest)'
         type: string
         default: ''
       compile_dlkm:
@@ -116,7 +116,7 @@ on:
           - POCO_X6
           - REDMI_15
           - REDMI_12
-        default: OP11
+        default: OP12R
       mlgo:
         description: 'enable mlgo [Machine Learning Guided Optimization] (requires compiler support)'
         required: true
