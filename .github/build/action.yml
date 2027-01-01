@@ -592,11 +592,9 @@ runs:
           exit 1
         fi
 
-        for file in modules.builtin modules.builtin.modinfo; do
-          if [[ -f "${MODULES_STAGING_ROOT}/${file}" ]]; then
-            cp "${MODULES_STAGING_ROOT}/${file}" "${DEPMOD_DIR_ROOT}/${file}"
-          fi
-        done
+        python3 "${GITHUB_WORKSPACE}/scripts/stage_depmod_metadata.py" \
+          --root "${DEPMOD_DIR_ROOT}" --builtins "${DIST_DIR}" \
+          --order "${MODULES_STAGING_ROOT}/modules.order"
 
         cd "${DEPMOD_DIR}"
         echo "::note:: Performing depmod"
@@ -826,6 +824,20 @@ runs:
           echo "Stopping build!"
           exit 1
         fi
+
+        # The running kernel is the GKI image in a mixed build. Its real
+        # built-in metadata is in DIST_DIR; MSM only builds modules.
+        order_args=(--order "${MODULES_STAGING_ROOT}/modules.order")
+        for EXT_MOD in ${EXT_MODULES:-}; do
+          if [[ -d "${MODULES_STAGING_ROOT}/extra/${EXT_MOD}" ]]; then
+            while IFS= read -r -d '' order_file; do
+              order_args+=(--order "$order_file")
+            done < <(find "${MODULES_STAGING_ROOT}/extra/${EXT_MOD}" -type f \
+              -name 'modules.order.*' -print0 | sort -z)
+          fi
+        done
+        python3 "${GITHUB_WORKSPACE}/scripts/stage_depmod_metadata.py" \
+          --root "${DEPMOD_DIR_ROOT}" --builtins "${DIST_DIR}" "${order_args[@]}"
 
         # Apply depmod and copy required artifacts
         cd "${DEPMOD_DIR}"
@@ -1225,6 +1237,20 @@ runs:
           grep -v -F -x -f "${DIST_DIR}/vendor_boot.modules.load" -f "${vendor_dlkm_modules_list}" \
            ${modules_order} > "${DIST_DIR}/modules.kbuild.extra"
         fi
+
+        # The running kernel is the GKI image in a mixed build. Its real
+        # built-in metadata is in DIST_DIR; MSM only builds modules.
+        order_args=(--order "${MODULES_STAGING_ROOT}/modules.order")
+        for EXT_MOD in ${EXT_MODULES:-}; do
+          if [[ -d "${MODULES_STAGING_ROOT}/extra/${EXT_MOD}" ]]; then
+            while IFS= read -r -d '' order_file; do
+              order_args+=(--order "$order_file")
+            done < <(find "${MODULES_STAGING_ROOT}/extra/${EXT_MOD}" -type f \
+              -name 'modules.order.*' -print0 | sort -z)
+          fi
+        done
+        python3 "${GITHUB_WORKSPACE}/scripts/stage_depmod_metadata.py" \
+          --root "${DEPMOD_DIR_ROOT}" --builtins "${DIST_DIR}" "${order_args[@]}"
 
         # Apply depmod and copy required artifacts
         cd "${DEPMOD_DIR}"
