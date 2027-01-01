@@ -345,6 +345,7 @@ runs:
       env:
         COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
         VENDOR_OVERRIDE: ${{ inputs.vendor_branch_or_commit }}
+        MSM_OVERRIDE: ${{ inputs.msm_branch_or_commit }}
       run: |
         set -euo pipefail
 
@@ -385,13 +386,19 @@ runs:
         
         if [[ "${TREE}" == "mixed" ]]; then
           cd "${ROOT_DIR}/msm-kernel"
-          if [[ -z "${{ inputs.msm_branch_or_commit }}" ]]; then
+          if [[ -z "$MSM_OVERRIDE" ]]; then
             echo "Custom branch or commit not specified, proceeding on current HEAD of msm kernel"
             echo "Current HEAD for MSM kernel repo is at:"
             git show HEAD --no-patch
+          elif [[ "$MSM_OVERRIDE" == Fresh16-5.15.227-power-backports-test ]]; then
+            # repo sync may only have fetched the manifest revision.
+            git fetch --no-tags --depth=1 https://github.com/terminal-beginner/android_kernel_oneplus_sm8550.git "refs/heads/$MSM_OVERRIDE"
+            git checkout --detach FETCH_HEAD
+            echo "Power backport MSM source at:"
+            git show HEAD --no-patch
           else
             git fetch --all --depth=1
-            git checkout "${{ inputs.msm_branch_or_commit }}"
+            git checkout "$MSM_OVERRIDE" --
             echo "Current HEAD for MSM kernel repo is at:"
             git show HEAD --no-patch
           fi
