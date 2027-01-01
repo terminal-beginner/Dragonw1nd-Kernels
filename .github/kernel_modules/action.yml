@@ -38,12 +38,12 @@ runs:
           -e CONFIG_WLAN_VENDOR_RALINK \
           -m CONFIG_RT2X00 \
           -m CONFIG_RT2800USB \
-          -m CONFIG_RT2800USB_RT33XX \
-          -m CONFIG_RT2800USB_RT35XX \
-          -m CONFIG_RT2800USB_RT3573 \
-          -m CONFIG_RT2800USB_RT53XX \
-          -m CONFIG_RT2800USB_RT55XX \
-          -m CONFIG_RT2800USB_UNKNOWN
+          -e CONFIG_RT2800USB_RT33XX \
+          -e CONFIG_RT2800USB_RT35XX \
+          -e CONFIG_RT2800USB_RT3573 \
+          -e CONFIG_RT2800USB_RT53XX \
+          -e CONFIG_RT2800USB_RT55XX \
+          -e CONFIG_RT2800USB_UNKNOWN
 
         # ATH drivers
         ./scripts/config --file arch/arm64/configs/modules.config \
