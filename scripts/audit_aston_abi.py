@@ -197,6 +197,11 @@ def main():
             if result["status"] == "compared":
                 print(f"  {name}: removed={len(result['removed'])}, added={len(result['added'])}, "
                       f"changed_crc={len(result['changed_crc'])}, unverified_crc={len(result['unverified_crc'])}")
+                for category in ("changed_crc", "removed", "added", "unverified_crc"):
+                    for symbol in result[category]:
+                        print(f"    {category}: {symbol}")
+                if result["changed_crc"] or result["removed"] or result["unverified_crc"]:
+                    print(f"::warning::{name} exported ABI requires review; see comparison report")
             else:
                 print(f"  {name}: {result['status']}")
         for name, status in report["comparison"]["layouts"].items():
