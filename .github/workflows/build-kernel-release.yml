@@ -53,7 +53,7 @@ on:
           - CUSTOM
         default: OOS16_CUSTOM_227
       common_source_profile:
-        description: 'Kernel + vendor source profile (power test: OP12R/OOS16_CUSTOM_227 only)'
+        description: 'COMMON + MSM + vendor source profile (power test: OP12R/OOS16_CUSTOM_227 only)'
         required: true
         type: choice
         options:
@@ -256,13 +256,14 @@ jobs:
           COMMON_PROFILE: ${{ inputs.common_source_profile }}
           COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
           VENDOR_OVERRIDE: ${{ inputs.vendor_branch_or_commit }}
+          MSM_OVERRIDE: ${{ inputs.msm_branch_or_commit }}
         run: |
           set -euo pipefail
           case "$COMMON_PROFILE" in
             manifest|'') ;;
             Fresh16-5.15.227-power-backports-test)
-              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none && -z "$COMMON_OVERRIDE" && -z "$VENDOR_OVERRIDE" ]] || {
-                echo "::error::Power test requires OP12R/OOS16_CUSTOM_227, release_type=none and blank manual COMMON/VENDOR overrides."
+              [[ "$BUILD_MODEL" == OP12R && "$BUILD_MANIFEST" == OOS16_CUSTOM_227 && "$RELEASE_TYPE" == none && -z "$COMMON_OVERRIDE" && -z "$VENDOR_OVERRIDE" && -z "$MSM_OVERRIDE" ]] || {
+                echo "::error::Power test requires OP12R/OOS16_CUSTOM_227, release_type=none and blank manual COMMON/MSM/VENDOR overrides."
                 exit 1
               }
               ;;
@@ -372,7 +373,7 @@ jobs:
           manifest: ${{ inputs.manifest }}
           clang_version: ${{ inputs.clang_version }}
           common_branch_or_commit: ${{ inputs.common_source_profile == 'Fresh16-5.15.227-power-backports-test' && inputs.common_source_profile || inputs.common_branch_or_commit }}
-          msm_branch_or_commit: ${{ inputs.msm_branch_or_commit }}
+          msm_branch_or_commit: ${{ inputs.common_source_profile == 'Fresh16-5.15.227-power-backports-test' && inputs.common_source_profile || inputs.msm_branch_or_commit }}
           vendor_branch_or_commit: ${{ inputs.common_source_profile == 'Fresh16-5.15.227-power-backports-test' && inputs.common_source_profile || inputs.vendor_branch_or_commit }}
           optimize_level: ${{ inputs.optimize_level }}
           kernel_uname: ${{ inputs.kernel_uname }}
