@@ -94,9 +94,13 @@ def capture(label):
                     'cass': PROC / 'sys/walt/sched_cass_enable', 'timer_migration': PROC / 'sys/kernel/timer_migration',
                     'rcu_normal': SYS / 'kernel/rcu_normal', 'rcu_expedited': SYS / 'kernel/rcu_expedited',
                     'rcu_lazy': SYS / 'module/rcutree/parameters/enable_rcu_lazy', 'mem_sleep': SYS / 'power/mem_sleep',
-                    'mglru': SYS / 'kernel/mm/lru_gen/enabled', 'swappiness': PROC / 'sys/vm/swappiness'}.items()},
+                    'mglru': SYS / 'kernel/mm/lru_gen/enabled', 'swappiness': PROC / 'sys/vm/swappiness',
+                    'unprivileged_bpf_disabled': PROC / 'sys/kernel/unprivileged_bpf_disabled',
+                    'chp_enabled': SYS / 'kernel/mm/chp/enabled', 'chp_anon_enable': SYS / 'kernel/mm/chp/anon_enable'}.items()},
                 cpu_idle={}, cpu_freq={}, network={}, gpu=fields(gpu, 'gpuclk gpubusy gpu_busy_percentage thermal_pwrlevel'),
-                zram=fields(zram, 'mm_stat io_stat bd_stat hybridswap_enable hybridswap_core_enable hybridswap_swapd_pause hybridswap_meminfo hybridswap_report hybridswap_stat_snap hybridswap_vmstat'),
+                zram=fields(zram, 'backing_dev disksize comp_algorithm mm_stat io_stat bd_stat hybridswap_enable hybridswap_core_enable hybridswap_swapd_pause hybridswap_meminfo hybridswap_report hybridswap_stat_snap hybridswap_vmstat'),
+                chp=counters(read(PROC / 'cont_pte_hugepage/stat')),
+                swaps=read(PROC / 'swaps'),
                 hybrid_policy=fields(memcg, 'memory.avail_buffers memory.zram_wm_ratio memory.stored_wm_ratio memory.swapd_memcgs_param'),
                 memory={k: v for k, v in counters(read(PROC / 'vmstat')).items() if k.startswith(('pgscan', 'pgsteal', 'pswp', 'allocstall', 'workingset', 'oom_kill'))},
                 pressure=fields(PROC / 'pressure', 'cpu memory io'), wakeups=wakeups(), soc_sleep=sleep_stats(),
@@ -197,6 +201,14 @@ def compare(a, b):
     report['timer_irq_delta'] = delta_map(a.get('timer_irqs', {}), b.get('timer_irqs', {}))
     report['screen_history_endpoints'] = [a.get('screen_history', []), b.get('screen_history', [])]
     report['zram_raw_endpoints'] = [a['zram'], b['zram']]
+    report['chp_delta'] = delta_map(a.get('chp', {}), b.get('chp', {}))
+    report['swap_endpoints'] = [a.get('swaps'), b.get('swaps')]
+    if b['settings'].get('cass') == '0':
+        report['warning'].append('CASS off at endpoint; check vendor module build and userspace policy.')
+    if b['settings'].get('unprivileged_bpf_disabled') == '0':
+        report['warning'].append('Unprivileged BPF enabled at endpoint despite hardened default; investigate userspace override.')
+    if b['zram'].get('backing_dev') in ('chp', 'none', ''):
+        report['warning'].append('No real ZRAM backing device reported; UFS writeback cannot be inferred from enable flags.')
     report['hybrid_policy_endpoints'] = [a['hybrid_policy'], b['hybrid_policy']]
     report['pressure_endpoints'] = [a['pressure'], b['pressure']]
     report['rcu_and_cass'] = [a['settings'], b['settings']]

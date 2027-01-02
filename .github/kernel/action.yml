@@ -923,6 +923,7 @@ runs:
 
         ./scripts/config --file arch/arm64/configs/kernel.config \
           -e CONFIG_WQ_POWER_EFFICIENT_DEFAULT \
+          -e CONFIG_BPF_UNPRIV_DEFAULT_OFF \
           -e CONFIG_RCU_LAZY \
           -d CONFIG_RCU_LAZY_DEFAULT_OFF \
           -e CONFIG_CPU_IDLE_GOV_TEO \
