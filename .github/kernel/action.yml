@@ -100,17 +100,8 @@ runs:
           fi
         fi
         echo "Using SUSFS ref: $SUSFS_BRANCH"
-        git clone https://gitlab.com/simonpunk/susfs4ksu.git
-        cd susfs4ksu
-        if [[ "$SUSFS_BRANCH" =~ ^[0-9a-fA-F]{40}$ ]]; then
-          git cat-file -e "$SUSFS_BRANCH^{commit}" 2>/dev/null || git fetch origin "$SUSFS_BRANCH"
-          git checkout --detach "$SUSFS_BRANCH"
-          [[ "$(git rev-parse HEAD)" == "${SUSFS_BRANCH,,}" ]] || exit 1
-        elif git rev-parse --verify "origin/$SUSFS_BRANCH^{commit}" >/dev/null 2>&1; then
-          git checkout --detach "origin/$SUSFS_BRANCH"
-        else
-          git checkout --detach "$SUSFS_BRANCH"
-        fi
+        bash "$GITHUB_WORKSPACE/scripts/source_cache_git.sh" susfs https://gitlab.com/simonpunk/susfs4ksu.git "$SUSFS_BRANCH" "$GITHUB_WORKSPACE/susfs4ksu" full no
+        cd "$GITHUB_WORKSPACE/susfs4ksu"
         SUSFS_COMMIT_SHA=$(git rev-parse HEAD)
         echo "SUSFS_COMMIT_SHA=$SUSFS_COMMIT_SHA" >> "$GITHUB_ENV"
         echo "- SUSFS: [$SUSFS_COMMIT_SHA](https://gitlab.com/simonpunk/susfs4ksu/-/commit/$SUSFS_COMMIT_SHA)" >> "$GITHUB_STEP_SUMMARY"
@@ -136,22 +127,21 @@ runs:
         echo "::group::Add KernelSU Next"
         cd "${ROOT_DIR}"
         echo "Adding KernelSU Next..."
-        KSUN_SETUP_REF=dev
-        if [[ "$KSUN_REQUEST" =~ ^[0-9a-fA-F]{40}$ ]]; then
-          KSUN_SETUP_REF="$KSUN_REQUEST"
+        # The upstream setup script unconditionally pulls, even for fixed
+        # commits. Materialize the selected ref first, then install the same
+        # symlink and Kconfig/Makefile entries without another network request.
+        KSUN_REF="${KSUN_REQUEST:-@latest-tag}"
+        bash "$GITHUB_WORKSPACE/scripts/source_cache_git.sh" ksun https://github.com/KernelSU-Next/KernelSU-Next.git "$KSUN_REF" "$ROOT_DIR/KernelSU-Next" full yes
+        driver_dir="$ROOT_DIR/common/drivers"
+        [[ -d "$driver_dir" ]] || driver_dir="$ROOT_DIR/drivers"
+        [[ -d "$driver_dir" && -d "$ROOT_DIR/KernelSU-Next/kernel" ]]
+        if [[ -e "$driver_dir/kernelsu" && ! -L "$driver_dir/kernelsu" ]]; then
+          echo "::error::Existing non-symlink KernelSU directory"; exit 1
         fi
-        if [[ -z "$KSUN_REQUEST" ]]; then
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/$KSUN_SETUP_REF/kernel/setup.sh" | bash -
-        else
-          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/$KSUN_SETUP_REF/kernel/setup.sh" | bash -s "$KSUN_REQUEST"
-        fi
-        cd KernelSU-Next
-        # Upstream setup.sh can fall back to its default branch on checkout failure.
-        if [[ "$KSUN_REQUEST" =~ ^[0-9a-fA-F]{40}$ ]] && [[ "$(git rev-parse HEAD)" != "${KSUN_REQUEST,,}" ]]; then
-          echo "::error::KernelSU-Next checkout did not honor requested SHA"
-          exit 1
-        fi
-        git submodule update --init --recursive
+        ln -sfn "$(realpath --relative-to="$driver_dir" "$ROOT_DIR/KernelSU-Next/kernel")" "$driver_dir/kernelsu"
+        grep -q 'kernelsu' "$driver_dir/Makefile" || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$driver_dir/Makefile"
+        grep -q 'source "drivers/kernelsu/Kconfig"' "$driver_dir/Kconfig" || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$driver_dir/Kconfig"
+        cd "$ROOT_DIR/KernelSU-Next"
         cd kernel
 
         COMMITS_COUNT=$(git rev-list --count HEAD)
@@ -421,8 +411,31 @@ runs:
         echo "::group::Adding BBG"
         cd "${ROOT_DIR}"
         echo "Adding BBG..."
-        if ! wget -q -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash -s main; then
-          echo "::warning::BBG setup script failed, continuing anyway"
+        if grep -q '#define DEFINE_LSM(lsm)' "$ROOT_DIR/common/include/linux/lsm_hooks.h"; then
+          bash "$GITHUB_WORKSPACE/scripts/source_cache_git.sh" bbg https://github.com/vc-teahouse/Baseband-guard.git main "$ROOT_DIR/Baseband-guard" full no
+          security_dir="$ROOT_DIR/common/security"
+          if [[ -e "$security_dir/baseband-guard" && ! -L "$security_dir/baseband-guard" ]]; then
+            echo "::error::Existing non-symlink Baseband-guard directory"; exit 1
+          fi
+          ln -sfn "$(realpath --relative-to="$security_dir" "$ROOT_DIR/Baseband-guard")" "$security_dir/baseband-guard"
+          grep -q 'baseband-guard/baseband_guard.o' "$security_dir/Makefile" ||
+            printf '\nobj-$(CONFIG_BBG) += baseband-guard/\n' >> "$security_dir/Makefile"
+          if ! grep -q 'security/baseband-guard/Kconfig' "$security_dir/Kconfig"; then
+            python3 - "$security_dir/Kconfig" <<'PY_BBG'
+        import pathlib, sys
+        p = pathlib.Path(sys.argv[1])
+        lines = p.read_text().splitlines(keepends=True)
+        pos = next((i for i in range(len(lines) - 1, -1, -1)
+                    if lines[i].strip() == "endmenu"), len(lines))
+        lines.insert(pos, 'source "security/baseband-guard/Kconfig"\n')
+        p.write_text("".join(lines))
+        PY_BBG
+          fi
+        else
+          # Preserve upstream legacy SELinux integration on older kernels.
+          if ! wget -q -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash -s main; then
+            echo "::warning::BBG setup script failed, continuing anyway"
+          fi
         fi
         cd "${ROOT_DIR}/common"
         ./scripts/config --file arch/arm64/configs/kernel.config -e CONFIG_BBG

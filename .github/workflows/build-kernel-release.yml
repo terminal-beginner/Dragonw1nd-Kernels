@@ -22,6 +22,12 @@ on:
         type: choice
         options: [full, kernel, modules, selected, dtb]
         default: full
+      source_sync_mode:
+        description: 'Source and dependency sync: cached snapshot, incremental resync, or fresh'
+        required: true
+        type: choice
+        options: [resync, cached, fresh]
+        default: resync
       selected_module:
         description: 'Selected mode: exact existing vendor module directory (vendor/...)'
         required: false
@@ -59,7 +65,7 @@ on:
         options:
           - manifest
           - Fresh16-5.15.227-power-backports-test
-        default: manifest
+        default: Fresh16-5.15.227-power-backports-test
       use_opt_patches:
         description: 'Do you want to add optimization patches in kernel?'
         required: true
@@ -232,6 +238,7 @@ jobs:
       vendor_dlkm_sha256: ${{ steps.build.outputs.vendor_dlkm_sha256 }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_SYNC_MODE: ${{ inputs.source_sync_mode || 'resync' }}
       BUILD_MODE: ${{ inputs.build_mode || 'full' }}
       SELECTED_MODULE: ${{ inputs.selected_module }}
       BUILD_AFDO: ${{ inputs.afdo }}
@@ -394,6 +401,26 @@ jobs:
       - name: Kernel Modules modifications
         id: _modules
         uses: ./.github/kernel_modules
+
+      - name: Fingerprint dependency Git cache
+        id: dep_snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only ref/SHA manifests are hashed; the cache itself contains Git
+          # metadata, not a second patched worktree.
+          cd "$DEPENDENCY_GIT_CACHE"
+          digest=$(find . -mindepth 2 -maxdepth 2 -type f \
+            \( -name ref -o -name sha \) -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-32)
+          echo "key=dep-git-v1-${{ runner.os }}-$digest" >> "$GITHUB_OUTPUT"
+          echo "Dependency Git cache: $(du -sh . | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save changed dependency Git cache
+        if: ${{ success() && env.DEPENDENCY_CACHE_MATCH != steps.dep_snapshot.outputs.key }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.DEPENDENCY_GIT_CACHE }}
+          key: ${{ steps.dep_snapshot.outputs.key }}
 
       - name: Start build
         id: build

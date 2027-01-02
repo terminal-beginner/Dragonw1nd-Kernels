@@ -219,6 +219,34 @@ runs:
         echo "Input validation OK."
         echo "::endgroup::"
 
+    - name: Prepare dependency Git cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "${SOURCE_SYNC_MODE:-resync}" in
+          resync|cached|fresh) ;;
+          *) echo "::error::Unknown source sync mode"; exit 1 ;;
+        esac
+        echo "DEPENDENCY_GIT_CACHE=$RUNNER_TEMP/dragonw1nd-dependency-git" >> "$GITHUB_ENV"
+        echo "SOURCE_PREP_START=$(date +%s)" >> "$GITHUB_ENV"
+
+    - name: Restore dependency Git cache
+      id: dep_restore
+      if: ${{ env.SOURCE_SYNC_MODE != 'fresh' }}
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ env.DEPENDENCY_GIT_CACHE }}
+        key: dep-git-v1-${{ runner.os }}-lookup
+        restore-keys: dep-git-v1-${{ runner.os }}-
+
+    - name: Record dependency cache result
+      shell: bash
+      env:
+        MATCH: ${{ steps.dep_restore.outputs.cache-matched-key }}
+      run: |
+        echo "DEPENDENCY_CACHE_MATCH=$MATCH" >> "$GITHUB_ENV"
+        echo "Dependency cache: ${MATCH:-miss or fresh}" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Clone AnyKernel3 and Other Dependencies
       shell: bash
       env:
@@ -229,16 +257,14 @@ runs:
         ANYKERNEL_BRANCH="gki-2.0"
 
         echo "Using AnyKernel3 branch: $ANYKERNEL_BRANCH"
-        git clone --depth=1 https://github.com/nullptr-t-oss/AnyKernel3.git -b "$ANYKERNEL_BRANCH"
+        dep="$GITHUB_WORKSPACE/scripts/source_cache_git.sh"
+        bash "$dep" anykernel3 https://github.com/nullptr-t-oss/AnyKernel3.git "$ANYKERNEL_BRANCH" "$GITHUB_WORKSPACE/AnyKernel3" shallow no
         # Use a single immutable patchset SHA for every build/matrix leg.
         if [[ ! "$PATCHSET_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
           echo "::error::kernel_patches_commit must be a full 40-character SHA"
           exit 1
         fi
-        git init -q kernel_patches
-        git -C kernel_patches remote add origin https://github.com/WildKernels/kernel_patches.git
-        git -C kernel_patches fetch --depth=1 origin "$PATCHSET_REF"
-        git -C kernel_patches checkout --detach FETCH_HEAD
+        bash "$dep" kernel_patches https://github.com/WildKernels/kernel_patches.git "$PATCHSET_REF" "$GITHUB_WORKSPACE/kernel_patches" shallow no
         PATCHSET_SHA=$(git -C kernel_patches rev-parse HEAD)
         if [[ "$PATCHSET_SHA" != "${PATCHSET_REF,,}" ]]; then
           echo "::error::kernel_patches SHA mismatch: $PATCHSET_SHA != $PATCHSET_REF"
@@ -247,7 +273,7 @@ runs:
         echo "KERNEL_PATCHES_COMMIT=$PATCHSET_SHA" >> "$GITHUB_ENV"
         echo "WildKernels kernel_patches: $PATCHSET_SHA"
         echo "- kernel_patches: [$PATCHSET_SHA](https://github.com/WildKernels/kernel_patches/commit/$PATCHSET_SHA)" >> "$GITHUB_STEP_SUMMARY"
-        git clone --depth=1 https://github.com/terminal-beginner/kernel_kit.git
+        bash "$dep" kernel_kit https://github.com/terminal-beginner/kernel_kit.git @default "$GITHUB_WORKSPACE/kernel_kit" shallow no
         # git clone --depth=1 https://github.com/Bouteillepleine/kernel_patches.git -b main bouton_kernel_patches
 
     - name: Setup Base Environment
@@ -314,7 +340,48 @@ runs:
         git config --global core.fsmonitor false
         git config --global index.threads $(nproc)
 
+    - name: Resolve source object cache identity
+      id: source_identity
+      shell: bash
+      env:
+        COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
+        VENDOR_OVERRIDE: ${{ inputs.vendor_branch_or_commit }}
+        MSM_OVERRIDE: ${{ inputs.msm_branch_or_commit }}
+      run: |
+        set -euo pipefail
+        # Fingerprint the requested manifest/device/profile, not build flags.
+        # Different compiler configurations can safely reuse the same source.
+        digest=$(printf '%s\0' "$MANIFEST" "$BRANCH" "$CODENAME" "$OS_SHORT" "$TREE" \
+          "$COMMON_OVERRIDE" "$VENDOR_OVERRIDE" "$MSM_OVERRIDE" | sha256sum | cut -c1-32)
+        echo "SOURCE_SYNC_START=$(date +%s)" >> "$GITHUB_ENV"
+        echo "prefix=src-git-v1-${{ runner.os }}-$digest-" >> "$GITHUB_OUTPUT"
+
+    - name: Restore source Git objects
+      id: source_restore
+      if: ${{ env.SOURCE_SYNC_MODE != 'fresh' }}
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ env.ANDROID_BUILD_TOP }}/.repo
+        key: ${{ steps.source_identity.outputs.prefix }}lookup
+        restore-keys: ${{ steps.source_identity.outputs.prefix }}
+
+    - name: Replay cached source snapshot
+      id: source_replay
+      if: ${{ env.SOURCE_SYNC_MODE == 'cached' && steps.source_restore.outputs.cache-matched-key != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$ANDROID_BUILD_TOP"
+        test -s .repo/dragonw1nd-source-lock.json
+        # Reconstruct working files from Git objects without remote fetches.
+        "$REPO" sync -l -j"$(nproc --all)" --fail-fast
+        python3 "$GITHUB_WORKSPACE/scripts/source_cache_lock.py" replay \
+          --root "$ANDROID_BUILD_TOP" --repo "$REPO" --lock .repo/dragonw1nd-source-lock.json
+        echo "replayed=true" >> "$GITHUB_OUTPUT"
+        echo "Source snapshot: restored without repo network sync" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Initialize and Sync Kernel Source
+      if: ${{ steps.source_replay.outputs.replayed != 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -341,6 +408,7 @@ runs:
         ${success} || { echo "repo sync failed after 3 attempts"; exit 1; }
 
     - name: Checkout custom branch or commit hash for sources
+      if: ${{ steps.source_replay.outputs.replayed != 'true' }}
       shell: bash
       env:
         COMMON_OVERRIDE: ${{ inputs.common_branch_or_commit }}
@@ -348,6 +416,25 @@ runs:
         MSM_OVERRIDE: ${{ inputs.msm_branch_or_commit }}
       run: |
         set -euo pipefail
+
+        checkout_override() {
+          local ref="$1" remote
+          [[ "$ref" != -* && "$ref" != *$'\n'* ]]
+          if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]] && git cat-file -e "$ref^{commit}" 2>/dev/null; then
+            git checkout --detach "$ref"
+            return
+          fi
+          # Explicit fetch avoids building an old local branch from a previous
+          # source snapshot. Use the repo project's configured remotes.
+          while IFS= read -r remote; do
+            if git fetch --no-tags --depth=1 "$remote" "$ref"; then
+              git checkout --detach FETCH_HEAD
+              return
+            fi
+          done < <(git remote)
+          echo "::error::Cannot resolve requested source ref: $ref"
+          return 1
+        }
 
         cd "${ROOT_DIR}/common"
         if [[ -z "$COMMON_OVERRIDE" ]]; then
@@ -361,8 +448,7 @@ runs:
           echo "Power backport test source at:"
           git show HEAD --no-patch
         else
-          git fetch --all --depth=1
-          git checkout "$COMMON_OVERRIDE" --
+          checkout_override "$COMMON_OVERRIDE"
           echo "Current HEAD for COMMON kernel repo is at:"
           git show HEAD --no-patch
         fi
@@ -378,8 +464,7 @@ runs:
           echo "Power backport vendor source at:"
           git show HEAD --no-patch
         else
-          git fetch --all --depth=1
-          git checkout "$VENDOR_OVERRIDE" --
+          checkout_override "$VENDOR_OVERRIDE"
           echo "Current HEAD for vendor modules repo is at:"
           git show HEAD --no-patch
         fi
@@ -397,12 +482,41 @@ runs:
             echo "Power backport MSM source at:"
             git show HEAD --no-patch
           else
-            git fetch --all --depth=1
-            git checkout "$MSM_OVERRIDE" --
+            checkout_override "$MSM_OVERRIDE"
             echo "Current HEAD for MSM kernel repo is at:"
             git show HEAD --no-patch
           fi
         fi
+
+    - name: Record exact source revision snapshot
+      id: source_snapshot
+      shell: bash
+      env:
+        CACHE_PREFIX: ${{ steps.source_identity.outputs.prefix }}
+        MATCH: ${{ steps.source_restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        lock="$ANDROID_BUILD_TOP/.repo/dragonw1nd-source-lock.json"
+        digest=$(python3 "$GITHUB_WORKSPACE/scripts/source_cache_lock.py" capture \
+          --root "$ANDROID_BUILD_TOP" --repo "$REPO" --lock "$lock")
+        # A manifest can change copy/link directives without changing project HEADs.
+        (cd "$ANDROID_BUILD_TOP"; "$REPO" manifest -r -o "$RUNNER_TEMP/dragonw1nd-resolved-manifest.xml")
+        manifest_digest=$(sha256sum "$RUNNER_TEMP/dragonw1nd-resolved-manifest.xml" | cut -d' ' -f1)
+        digest=$(printf '%s\n' "$digest" "$manifest_digest" | sha256sum | cut -d' ' -f1)
+        cp "$lock" "$DIST_DIR/source-revisions.json"
+        echo "key=$CACHE_PREFIX$digest" >> "$GITHUB_OUTPUT"
+        echo "Source sync mode: ${SOURCE_SYNC_MODE:-resync}" >> "$GITHUB_STEP_SUMMARY"
+        echo "Source Git cache: ${MATCH:-miss or fresh}" >> "$GITHUB_STEP_SUMMARY"
+        echo "Source Git metadata: $(du -sh "$ANDROID_BUILD_TOP/.repo" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+        echo "Source restore/sync/replay: $(( $(date +%s) - SOURCE_SYNC_START )) seconds" >> "$GITHUB_STEP_SUMMARY"
+        echo "Source plus initial dependencies preparation: $(( $(date +%s) - SOURCE_PREP_START )) seconds" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Save changed source Git objects
+      if: ${{ success() && steps.source_restore.outputs.cache-matched-key != steps.source_snapshot.outputs.key }}
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ env.ANDROID_BUILD_TOP }}/.repo
+        key: ${{ steps.source_snapshot.outputs.key }}
 
     - name: Export kernel build-tools path
       shell: bash
