@@ -17,7 +17,7 @@ on:
           - Release
         default: none
       build_mode:
-        description: 'Build scope (partial modes are Aston compile-only, not releases)'
+        description: 'Build scope (kernel adds test AK3; other partial modes compile-only)'
         required: true
         type: choice
         options: [full, kernel, modules, selected, dtb]
@@ -430,6 +430,19 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 1
+
+      - name: Package experimental kernel-only AK3
+        if: ${{ env.BUILD_MODE == 'kernel' }}
+        shell: bash
+        run: bash "${GITHUB_WORKSPACE}/scripts/package_kernel_only_ak3.sh"
+
+      - name: Upload kernel-only AK3 ZIP (direct download)
+        if: ${{ env.BUILD_MODE == 'kernel' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.DIST_DIR }}/kernel-only-ak3/AK3-aston-kernel-only-TEST.zip
+          archive: false
+          if-no-files-found: error
 
       - name: Upload partial failure diagnostics
         if: ${{ failure() && env.BUILD_MODE != 'full' && env.DIST_DIR != '' }}

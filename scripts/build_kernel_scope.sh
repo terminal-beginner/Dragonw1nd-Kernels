@@ -356,6 +356,7 @@ if [[ "$BUILD_MODE" == kernel ]]; then
   python3 "${GITHUB_WORKSPACE}/scripts/audit_aston_abi.py" --out-dir "$layout_out" --report "$PARTIAL_DIR/aston-abi-report.json"
   rm -rf "$layout_out"
   echo "Only current GKI Image/layouts; module CRC comparison requires Full Build" >> "$PARTIAL_DIR/BUILD_SCOPE.txt"
+  echo "A separate experimental boot-only AK3 may be uploaded; use only with verified matching modules." >> "$PARTIAL_DIR/BUILD_SCOPE.txt"
   echo "duration=${SECONDS}" >> "$GITHUB_OUTPUT"
   exit 0
 fi

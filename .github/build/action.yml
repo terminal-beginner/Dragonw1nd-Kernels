@@ -270,6 +270,9 @@ runs:
         find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS
         test -s SHA256SUMS
         printf '### %s compile-only build\nNo flashable release or recovery certification. See BUILD_SCOPE.txt and checksums.\n' "$BUILD_MODE" >> "$GITHUB_STEP_SUMMARY"
+        if [[ "$BUILD_MODE" == kernel ]]; then
+          echo 'Separate experimental boot-only AK3: use only with verified matching modules; no full ABI certification.' >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: Cleanup stale module staging
       if: ${{ env.BUILD_MODE == 'full' }}

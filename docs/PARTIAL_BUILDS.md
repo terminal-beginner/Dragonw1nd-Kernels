@@ -4,8 +4,10 @@ The default `full` mode retains the existing build, ABI inventory, DLKM audit
 (when partition compilation is enabled), release and Telegram distribution.
 
 For Aston / OOS16_CUSTOM_227 only, use `release_type: none` for partial modes.
-Partial artifacts are **compile-only**, never published to GitHub Releases or
-Telegram as flashable packages. `compile_dlkm` is only used by full builds.
+Partial builds are never published to GitHub Releases or Telegram.
+Kernel-only builds additionally upload a separate experimental boot-only AK3 ZIP
+as a directly downloadable Actions artifact. Other partial modes are compile-only.
+`compile_dlkm` is only used by full builds.
 AFDO paths are accepted in every mode. Full/kernel builds retain the existing
 GKI AutoFDO configuration; module/selected/DTB builds reuse a full GKI built
 with the exact same AFDO profile bytes. MSM/vendor compilation retains the
@@ -15,10 +17,16 @@ The profile SHA256 participates in cache selection and provenance checks.
 | Mode | Outputs / behavior |
 | --- | --- |
 | full | Existing GKI, MSM, Oplus/QCOM modules, DTBs and packaging |
-| kernel | GKI Image/Image.gz/Image.lz4, vmlinux, config and layout-only report |
+| kernel | Separate `AK3-aston-kernel-only-TEST.zip` and compile-only artifact with GKI Image/Image.gz/Image.lz4, vmlinux, config and layout-only report |
 | modules | Reuse matching GKI; compile MSM and ordered Oplus/QCOM modules, strict CRC/vermagic audit, archives of new .ko files |
 | selected | One exact existing external vendor build-list directory; reuse matching GKI/MSM state and cached dependency exports |
 | dtb | Reuse matching GKI; compile MSM DTBs and vendor overlays, DTB archive |
+
+For kernel-only testing, download the AK3 ZIP directly from Actions; it contains
+only the freshly built Image and the boot installer, not modules or DTBOs.
+Keep a known-good boot backup and use only with verified matching installed
+modules. A kernel-only build does not certify module CRCs, ABI or recovery.
+The compile-only artifact remains separate for diagnostics.
 
 Run one successful **full** build on the same branch and matching build
 settings first to populate the new v3 incremental cache. The build log must
